@@ -19,6 +19,8 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 	"unsafe"
@@ -51,12 +53,20 @@ type overlayUpdate struct {
 // sourceOverlay is the result of verifying and decrypting an image file
 // recovered for a candidate rectangle.
 type sourceOverlay struct {
-	ok          bool
-	rect        detect.Rect // fitted rectangle in screenshot coordinates
+	ok   bool
+	rect detect.Rect // fitted rectangle in screenshot coordinates
+	// detectRect and detectSig identify the on-screen detection that produced
+	// this source. They can belong to a lower-ranked candidate (probeSource
+	// tries several), so the ROI poll must watch this rectangle rather than
+	// assuming dets[0] was used.
+	detectRect  detect.Rect
+	detectSig   uint64
 	pixels      []byte
 	path        string
 	via         string
 	score       float64 // candidate score from the screen
+	screenPath  float64
+	screenSeam  float64
 	sourceScore float64
 	sourcePath  float64
 	sourceSeam  float64
@@ -119,12 +129,73 @@ func (c *sourceProbeCache) put(k sourceProbeKey, res sourceOverlay) {
 	}
 }
 
+type sourceVerifyKey struct {
+	path string
+	mod  int64
+	size int64
+}
+
+type sourceVerifyEntry struct {
+	w, h        int
+	sig         source.BlockSignature
+	haveSig     bool
+	haveMetrics bool
+	obf         bool
+	score       float64
+	pathMean    float64
+	seamMean    float64
+}
+
+// sourceVerifyCache remembers the coarse colour signature and obfuscation
+// metrics of candidate files keyed by path, modification time and size. It
+// spares repeated expensive image decodes when the same viewer cache entries
+// are probed again for a different screen image.
+type sourceVerifyCache struct {
+	mu      sync.Mutex
+	entries map[sourceVerifyKey]sourceVerifyEntry
+	order   []sourceVerifyKey
+}
+
+const maxSourceVerifyEntries = 256
+
+func newSourceVerifyCache() *sourceVerifyCache {
+	return &sourceVerifyCache{entries: make(map[sourceVerifyKey]sourceVerifyEntry)}
+}
+
+func (c *sourceVerifyCache) get(k sourceVerifyKey, valid bool) (sourceVerifyEntry, bool) {
+	if !valid {
+		return sourceVerifyEntry{}, false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	e, ok := c.entries[k]
+	return e, ok
+}
+
+func (c *sourceVerifyCache) put(k sourceVerifyKey, e sourceVerifyEntry, valid bool) {
+	if !valid {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if _, ok := c.entries[k]; !ok {
+		c.order = append(c.order, k)
+	}
+	c.entries[k] = e
+	for len(c.order) > maxSourceVerifyEntries {
+		old := c.order[0]
+		c.order = c.order[1:]
+		delete(c.entries, old)
+	}
+}
+
 // App is the process-wide application state. All UI-thread-only fields are
 // touched from the message loop; only the monitoring goroutine reads cfg.
 type App struct {
-	cfg     config.Config
-	cfgPath string
-	logFile *os.File
+	cfg         config.Config
+	cfgPath     string
+	logFile     *os.File
+	verifyCache *sourceVerifyCache
 
 	hInst uintptr
 	hwnd  uintptr
@@ -156,9 +227,10 @@ func main() {
 	}
 
 	app := &App{
-		cfg:     cfg,
-		cfgPath: cfgPath,
-		updates: make(chan overlayUpdate, 8),
+		cfg:         cfg,
+		cfgPath:     cfgPath,
+		verifyCache: newSourceVerifyCache(),
+		updates:     make(chan overlayUpdate, 8),
 	}
 	currentApp = app
 	app.initLogging()
@@ -379,21 +451,37 @@ func (a *App) scanShot(shot *capture.Screenshot, gen uint64, shown *bool, lastRe
 		return
 	}
 
+	// The overlay may have been produced from a lower-ranked detection, so look
+	// for the recorded rectangle among all current detections instead of only
+	// comparing against dets[0].
+	if *shown {
+		for _, cand := range dets {
+			if cand.Rect != *lastRect {
+				continue
+			}
+			crop := shot.Crop(cand.Rect.X, cand.Rect.Y, cand.Rect.W, cand.Rect.H)
+			if hashBytes(crop) == *lastSig {
+				return
+			}
+			break
+		}
+	}
+
 	d := dets[0]
 	src := shot.Crop(d.Rect.X, d.Rect.Y, d.Rect.W, d.Rect.H)
 	// Hash the on-screen image rather than the decrypted result: if the image
 	// itself is unchanged we can skip unscrambling even when other parts of the
 	// screen change and trigger a new detection pass.
 	srcSig := hashBytes(src)
-	if *shown && d.Rect == *lastRect && srcSig == *lastSig {
-		return
-	}
 
+	probeMs := int64(0)
 	if a.cfg.SourceFileLookup {
 		key := sourceProbeKey{rect: d.Rect, sig: srcSig}
 		res, hit := cache.get(key)
 		if !hit {
+			start := time.Now()
 			res = a.probeSource(shot, dets)
+			probeMs = time.Since(start).Milliseconds()
 			cache.put(key, res)
 		}
 		if res.ok {
@@ -408,13 +496,14 @@ func (a *App) scanShot(shot *capture.Screenshot, gen uint64, shown *bool, lastRe
 				score:   res.score,
 			})
 			*shown = true
-			*lastRect = d.Rect
-			*lastSig = srcSig
-			log.Printf("detected rect=(%d,%d %dx%d) score=%.2f path=%.2f seam=%.2f source=%s via=%s native=%dx%d overlay=(%d,%d %dx%d) sourceScore=%.2f sourcePath=%.2f sourceSeam=%.2f",
-				d.Rect.X, d.Rect.Y, d.Rect.W, d.Rect.H, d.Score, d.PathMean, d.SeamMean,
+			*lastRect = res.detectRect
+			*lastSig = res.detectSig
+			log.Printf("detected rect=(%d,%d %dx%d) score=%.2f path=%.2f seam=%.2f source=%s via=%s native=%dx%d overlay=(%d,%d %dx%d) sourceScore=%.2f sourcePath=%.2f sourceSeam=%.2f probe=%dms",
+				res.detectRect.X, res.detectRect.Y, res.detectRect.W, res.detectRect.H,
+				res.score, res.screenPath, res.screenSeam,
 				res.path, res.via, res.srcW, res.srcH,
 				res.rect.X, res.rect.Y, res.rect.W, res.rect.H,
-				res.sourceScore, res.sourcePath, res.sourceSeam)
+				res.sourceScore, res.sourcePath, res.sourceSeam, probeMs)
 			return
 		}
 	}
@@ -424,8 +513,8 @@ func (a *App) scanShot(shot *capture.Screenshot, gen uint64, shown *bool, lastRe
 			a.sendUpdate(overlayUpdate{gen: gen, visible: false})
 			*shown = false
 		}
-		log.Printf("suspected rect=(%d,%d %dx%d) score=%.2f path=%.2f seam=%.2f rejected: no verifiable source file",
-			d.Rect.X, d.Rect.Y, d.Rect.W, d.Rect.H, d.Score, d.PathMean, d.SeamMean)
+		log.Printf("suspected rect=(%d,%d %dx%d) score=%.2f path=%.2f seam=%.2f rejected: no verifiable source file probe=%dms",
+			d.Rect.X, d.Rect.Y, d.Rect.W, d.Rect.H, d.Score, d.PathMean, d.SeamMean, probeMs)
 		return
 	}
 
@@ -465,7 +554,17 @@ func (a *App) probeSource(shot *capture.Screenshot, dets []detect.Detection) sou
 			continue
 		}
 		crop := shot.Crop(d.Rect.X, d.Rect.Y, d.Rect.W, d.Rect.H)
-		if res, ok := a.trySourceCandidates(source.Candidates(win), d, crop); ok {
+		cands := source.Candidates(win)
+		specific := make([]source.Candidate, 0, len(cands))
+		var fallback []source.Candidate
+		for _, c := range cands {
+			if c.Fallback {
+				fallback = append(fallback, c)
+			} else {
+				specific = append(specific, c)
+			}
+		}
+		if res, ok := a.trySourceCandidates(specific, d, crop); ok {
 			return res
 		}
 		if res, ok := a.trySourceCandidates(source.AppImageCandidates(win, d.Rect.W, d.Rect.H), d, crop); ok {
@@ -475,6 +574,11 @@ func (a *App) probeSource(shot *capture.Screenshot, dets []detect.Detection) sou
 			if res, ok := a.trySourceCandidates(opens, d, crop); ok {
 				return res
 			}
+		}
+		// Generic recent files are the last resort: they are often unrelated
+		// personal images and decoding them is expensive.
+		if res, ok := a.trySourceCandidates(fallback, d, crop); ok {
+			return res
 		}
 	}
 	return sourceOverlay{}
@@ -490,60 +594,167 @@ func ambiguousVia(via string) bool {
 	return via == "app-cache" || via == "recent-unmatched"
 }
 
+const sourceVerifyWorkers = 4
+
 func (a *App) trySourceCandidates(cands []source.Candidate, d detect.Detection, crop []byte) (sourceOverlay, bool) {
-	for _, c := range cands {
-		iw, ih, err := source.ImageSize(c.Path)
-		if err != nil {
-			log.Printf("source: %s (%s): %v", c.Path, c.Via, err)
-			continue
+	if len(cands) == 0 {
+		return sourceOverlay{}, false
+	}
+	cropSig := source.ComputeBlockSignature(crop, d.Rect.W, d.Rect.H)
+	// Verify candidates in small prioritized batches. Decoding a full-size
+	// photo is by far the most expensive part of source probing; using several
+	// cores turns a multi-candidate miss from seconds into a fraction of one,
+	// while batches keep the original candidate priority order.
+	for start := 0; start < len(cands); start += sourceVerifyWorkers {
+		end := start + sourceVerifyWorkers
+		if end > len(cands) {
+			end = len(cands)
 		}
-		if !aspectCompatible(iw, ih, d.Rect.W, d.Rect.H) {
-			continue
+		batch := cands[start:end]
+		out := make([]sourceOverlay, len(batch))
+		ok := make([]bool, len(batch))
+		var wg sync.WaitGroup
+		for i := range batch {
+			wg.Add(1)
+			go func(i int) {
+				defer wg.Done()
+				out[i], ok[i] = a.verifySourceCandidate(batch[i], d, crop, cropSig)
+			}(i)
 		}
-		img, err := source.LoadImage(c.Path)
-		if err != nil {
-			log.Printf("source: %s (%s): %v", c.Path, c.Via, err)
-			continue
-		}
-		if img.W != iw || img.H != ih {
-			if !aspectCompatible(img.W, img.H, d.Rect.W, d.Rect.H) {
-				continue
+		wg.Wait()
+		for i := range batch {
+			if ok[i] {
+				return out[i], true
 			}
 		}
-		if ambiguousVia(c.Via) {
-			diff := source.BlockDiff(img.Pixels, img.W, img.H, crop, d.Rect.W, d.Rect.H)
-			if diff > blockDiffLimit {
-				log.Printf("source: %s (%s) does not match the screen crop (diff=%.1f)", c.Path, c.Via, diff)
-				continue
-			}
-		}
-		score, pathMean, seamMean := detect.ScoreImage(img.Pixels, img.W, img.H, a.cfg)
-		if !detect.IsObfuscated(score, pathMean, seamMean, a.cfg) {
-			log.Printf("source: %s (%s) is not an obfuscated image (score=%.2f path=%.2f seam=%.2f)",
-				c.Path, c.Via, score, pathMean, seamMean)
-			continue
-		}
-		dec := decrypt.Unscramble(img.Pixels, img.W, img.H, a.cfg.DecryptRounds)
-		outRect := fitRect(d.Rect, img.W, img.H)
-		pixels := decrypt.Resize(dec, img.W, img.H, outRect.W, outRect.H)
-		if len(pixels) < outRect.W*outRect.H*4 {
-			continue
-		}
-		return sourceOverlay{
-			ok:          true,
-			rect:        outRect,
-			pixels:      pixels,
-			path:        c.Path,
-			via:         c.Via,
-			score:       d.Score,
-			sourceScore: score,
-			sourcePath:  pathMean,
-			sourceSeam:  seamMean,
-			srcW:        img.W,
-			srcH:        img.H,
-		}, true
 	}
 	return sourceOverlay{}, false
+}
+
+// previewMatches checks a viewer thumbnail against the screen crop using only
+// the coarse block signature. Decoding a _720 thumbnail is far cheaper than
+// decoding the original multi-megapixel file, so unrelated cache entries are
+// rejected here before the full image is touched.
+func (a *App) previewMatches(path string, cropSig source.BlockSignature) bool {
+	var key sourceVerifyKey
+	statOK := false
+	if info, err := os.Stat(path); err == nil {
+		key = sourceVerifyKey{path: path, mod: info.ModTime().UnixNano(), size: info.Size()}
+		statOK = true
+	}
+	ent, cached := a.verifyCache.get(key, statOK)
+	if cached && ent.haveSig {
+		return ent.sig.Diff(cropSig) <= blockDiffLimit
+	}
+	img, err := source.LoadImage(path)
+	if err != nil {
+		return false
+	}
+	ent.w, ent.h = img.W, img.H
+	ent.sig = source.ComputeBlockSignature(img.Pixels, img.W, img.H)
+	ent.haveSig = true
+	a.verifyCache.put(key, ent, statOK)
+	return ent.sig.Diff(cropSig) <= blockDiffLimit
+}
+
+func (a *App) verifySourceCandidate(c source.Candidate, d detect.Detection, crop []byte, cropSig source.BlockSignature) (sourceOverlay, bool) {
+	var key sourceVerifyKey
+	statOK := false
+	if info, err := os.Stat(c.Path); err == nil {
+		key = sourceVerifyKey{path: c.Path, mod: info.ModTime().UnixNano(), size: info.Size()}
+		statOK = true
+	}
+	ent, cached := a.verifyCache.get(key, statOK)
+	iw, ih := ent.w, ent.h
+	if !cached || iw <= 0 || ih <= 0 {
+		var err error
+		iw, ih, err = source.ImageSize(c.Path)
+		if err != nil {
+			log.Printf("source: %s (%s): %v", c.Path, c.Via, err)
+			return sourceOverlay{}, false
+		}
+		ent.w, ent.h = iw, ih
+	}
+	if !aspectCompatible(iw, ih, d.Rect.W, d.Rect.H) {
+		return sourceOverlay{}, false
+	}
+	if ent.haveMetrics && !ent.obf {
+		return sourceOverlay{}, false
+	}
+	ambiguous := ambiguousVia(c.Via)
+	if ambiguous && ent.haveSig && ent.sig.Diff(cropSig) > blockDiffLimit {
+		// Rejected from the cached signature; do not log every repeat.
+		return sourceOverlay{}, false
+	}
+	if ambiguous && c.PreviewPath != "" && !strings.EqualFold(c.PreviewPath, c.Path) {
+		if !a.previewMatches(c.PreviewPath, cropSig) {
+			return sourceOverlay{}, false
+		}
+	}
+
+	img, err := source.LoadImage(c.Path)
+	if err != nil {
+		log.Printf("source: %s (%s): %v", c.Path, c.Via, err)
+		return sourceOverlay{}, false
+	}
+	if img.W != iw || img.H != ih {
+		if !aspectCompatible(img.W, img.H, d.Rect.W, d.Rect.H) {
+			return sourceOverlay{}, false
+		}
+		ent.w, ent.h = img.W, img.H
+	}
+	if !ent.haveSig {
+		ent.sig = source.ComputeBlockSignature(img.Pixels, img.W, img.H)
+		ent.haveSig = true
+		a.verifyCache.put(key, ent, statOK)
+		if ambiguous {
+			diff := ent.sig.Diff(cropSig)
+			if diff > blockDiffLimit {
+				log.Printf("source: %s (%s) does not match the screen crop (diff=%.1f)", c.Path, c.Via, diff)
+				return sourceOverlay{}, false
+			}
+		}
+	}
+	if !ent.haveMetrics {
+		score, pathMean, seamMean := detect.ScoreImage(img.Pixels, img.W, img.H, a.cfg)
+		ent.haveMetrics = true
+		ent.obf = detect.IsObfuscated(score, pathMean, seamMean, a.cfg)
+		ent.score = score
+		ent.pathMean = pathMean
+		ent.seamMean = seamMean
+		a.verifyCache.put(key, ent, statOK)
+		if !ent.obf {
+			log.Printf("source: %s (%s) is not an obfuscated image (score=%.2f path=%.2f seam=%.2f)",
+				c.Path, c.Via, score, pathMean, seamMean)
+			return sourceOverlay{}, false
+		}
+	}
+	if !ent.obf {
+		return sourceOverlay{}, false
+	}
+	dec := decrypt.Unscramble(img.Pixels, img.W, img.H, a.cfg.DecryptRounds)
+	outRect := fitRect(d.Rect, img.W, img.H)
+	pixels := decrypt.Resize(dec, img.W, img.H, outRect.W, outRect.H)
+	if len(pixels) < outRect.W*outRect.H*4 {
+		return sourceOverlay{}, false
+	}
+	return sourceOverlay{
+		ok:          true,
+		rect:        outRect,
+		detectRect:  d.Rect,
+		detectSig:   hashBytes(crop),
+		pixels:      pixels,
+		path:        c.Path,
+		via:         c.Via,
+		score:       d.Score,
+		screenPath:  d.PathMean,
+		screenSeam:  d.SeamMean,
+		sourceScore: ent.score,
+		sourcePath:  ent.pathMean,
+		sourceSeam:  ent.seamMean,
+		srcW:        img.W,
+		srcH:        img.H,
+	}, true
 }
 
 func aspectCompatible(iw, ih, rw, rh int) bool {

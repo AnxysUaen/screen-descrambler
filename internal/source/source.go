@@ -14,6 +14,14 @@ import (
 type Candidate struct {
 	Path string
 	Via  string
+	// PreviewPath is an optional smaller version of the same picture (for
+	// example a viewer's _720 thumbnail). Callers can compare it with the
+	// screen crop cheaply before decoding the full-resolution Path.
+	PreviewPath string
+	// Fallback marks a low-confidence guess from the recent-files list that
+	// has no relationship to the window title or process. Callers should try
+	// more specific sources (viewer caches, open handles) before these.
+	Fallback bool
 }
 
 // Candidates returns plausible source image files for the window, ordered by
@@ -115,7 +123,7 @@ func Candidates(w Window) []Candidate {
 			continue
 		}
 		seen[key] = true
-		out = append(out, Candidate{Path: rp, Via: "recent-unmatched"})
+		out = append(out, Candidate{Path: rp, Via: "recent-unmatched", Fallback: true})
 		added++
 	}
 	return out

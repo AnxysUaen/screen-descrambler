@@ -298,9 +298,28 @@ func TestScanAppImagesAndAspectFilter(t *testing.T) {
 	if len(got) == 0 || !strings.Contains(got[0].Path, "Ori") {
 		t.Fatalf("appImageCandidates = %+v, want Ori image first", got)
 	}
+	if len(got) != 1 {
+		t.Fatalf("appImageCandidates kept %d variants of one picture: %+v", len(got), got)
+	}
+	if got[0].PreviewPath == "" || !strings.Contains(got[0].PreviewPath, "Thumb") {
+		t.Fatalf("PreviewPath = %q, want the Thumb variant", got[0].PreviewPath)
+	}
 	// A square display rectangle is far from the image aspect and returns nothing.
 	if got := appImageCandidates([]appCacheSpec{spec}, 160, 160); len(got) != 0 {
 		t.Fatalf("aspect filter returned %+v for a square rect", got)
+	}
+}
+
+func TestAppImageGroupKey(t *testing.T) {
+	base := filepath.Join("C:", "pics", "2026-12")
+	a := appImageGroupKey(filepath.Join(base, "Ori", "abc123.jpg"))
+	b := appImageGroupKey(filepath.Join(base, "Thumb", "abc123_0.jpg"))
+	c := appImageGroupKey(filepath.Join(base, "Thumb", "abc123_720.jpg"))
+	if a != b || a != c {
+		t.Fatalf("variants not grouped: %q %q %q", a, b, c)
+	}
+	if d := appImageGroupKey(filepath.Join(base, "Ori", "other.jpg")); d == a {
+		t.Fatalf("different images share group %q", a)
 	}
 }
 

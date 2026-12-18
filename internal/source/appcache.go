@@ -27,7 +27,13 @@ func appImageCandidates(specs []appCacheSpec, rectW, rectH int) []Candidate {
 		return nil
 	}
 	rectAR := float64(rectW) / float64(rectH)
-	var out []Candidate
+	type groupSize struct {
+		path string
+		area int
+		ori  bool
+	}
+	var order []string
+	groups := make(map[string][]groupSize)
 	seen := make(map[string]bool)
 	for _, spec := range specs {
 		for _, e := range cachedAppImages(spec) {
@@ -44,13 +50,67 @@ func appImageCandidates(specs []appCacheSpec, rectW, rectH int) []Candidate {
 				continue
 			}
 			seen[key] = true
-			out = append(out, Candidate{Path: e.path, Via: "app-cache"})
-			if len(out) >= 24 {
-				return out
+			group := appImageGroupKey(e.path)
+			if _, ok := groups[group]; !ok {
+				order = append(order, group)
+			}
+			groups[group] = append(groups[group], groupSize{path: e.path, area: w * h, ori: e.ori})
+			if len(order) >= 24 {
+				break
 			}
 		}
 	}
+	out := make([]Candidate, 0, len(order))
+	for _, group := range order {
+		if len(out) >= 24 {
+			break
+		}
+		entries := groups[group]
+		// Prefer the original for the final overlay, and the largest thumbnail
+		// as a cheap content-match prefilter before decoding the original.
+		var best, preview groupSize
+		haveBest, havePreview := false, false
+		for _, e := range entries {
+			if !haveBest || (e.ori && !best.ori) || (e.ori == best.ori && e.area > best.area) {
+				best = e
+				haveBest = true
+			}
+			if !e.ori && (!havePreview || e.area > preview.area) {
+				preview = e
+				havePreview = true
+			}
+		}
+		c := Candidate{Path: best.path, Via: "app-cache"}
+		if havePreview && !strings.EqualFold(preview.path, best.path) {
+			c.PreviewPath = preview.path
+		}
+		out = append(out, c)
+	}
 	return out
+}
+
+// appImageGroupKey maps QQ-style "hash.jpg", "hash_0.jpg" and
+// "hash_720.jpg" files in the same month folder to one group key.
+func appImageGroupKey(path string) string {
+	dir := filepath.Dir(path)
+	monthDir := filepath.Dir(dir)
+	base := strings.ToLower(filepath.Base(path))
+	ext := filepath.Ext(base)
+	stem := strings.TrimSuffix(base, ext)
+	if i := strings.LastIndexByte(stem, '_'); i > 0 {
+		suffix := stem[i+1:]
+		allDigits := suffix != ""
+		for _, c := range suffix {
+			if c < '0' || c > '9' {
+				allDigits = false
+				break
+			}
+		}
+		if allDigits {
+			stem = stem[:i]
+		}
+	}
+	return strings.ToLower(monthDir) + "|" + stem
 }
 
 // appCacheSpec describes a viewer's picture-cache folder. mustContain is a
