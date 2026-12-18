@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"sync"
 	"syscall"
+	"time"
 	"unsafe"
 
 	"screen-descrambler/internal/winapi"
@@ -41,6 +42,15 @@ func init() {
 	wndProcPtr = syscall.NewCallback(windowProc)
 }
 
+type statusCmd struct {
+	text string
+	busy bool
+}
+
+// busyDisplayDelay is how long a transient busy stage must stay unchanged
+// before it is shown. Fast scan cycles therefore do not flicker the window.
+const busyDisplayDelay = 180 * time.Millisecond
+
 // Status owns the status window.
 type Status struct {
 	hwnd uintptr
@@ -49,6 +59,9 @@ type Status struct {
 
 	mu   sync.Mutex
 	text string
+
+	ch   chan statusCmd
+	done chan struct{}
 }
 
 func windowProc(hwnd, msg, wparam, lparam uintptr) uintptr {
@@ -139,7 +152,13 @@ func New() (*Status, error) {
 		return nil, fmt.Errorf("CreateFontW status failed")
 	}
 
-	s := &Status{hwnd: hwnd, w: statusW, h: statusH, font: font, text: "屏幕解混淆 · 启动中…"}
+	s := &Status{
+		hwnd: hwnd, w: statusW, h: statusH, font: font,
+		text: "屏幕解混淆 · 启动中…",
+		ch:   make(chan statusCmd, 1),
+		done: make(chan struct{}),
+	}
+	go s.loop()
 	active = s
 	if rgn, _, _ := winapi.ProcCreateRoundRectRgn.Call(0, 0, uintptr(statusW+1), uintptr(statusH+1), radius*2, radius*2); rgn != 0 {
 		winapi.ProcSetWindowRgn.Call(hwnd, rgn, 1)
@@ -151,21 +170,97 @@ func New() (*Status, error) {
 	return s, nil
 }
 
-// SetText updates the displayed stage. It is safe to call from any goroutine.
-func (s *Status) SetText(text string) {
-	if s == nil || text == "" {
+func (s *Status) send(cmd statusCmd) {
+	if s == nil || cmd.text == "" {
 		return
 	}
+	select {
+	case s.ch <- cmd:
+	default:
+		// Keep only the latest update when the monitor is updating faster
+		// than the UI can consume it.
+		select {
+		case <-s.ch:
+		default:
+		}
+		select {
+		case s.ch <- cmd:
+		default:
+		}
+	}
+}
+
+func (s *Status) apply(text string) {
 	s.mu.Lock()
 	if s.text == text {
 		s.mu.Unlock()
 		return
 	}
 	s.text = text
+	hwnd := s.hwnd
 	s.mu.Unlock()
-	if s.hwnd != 0 {
-		winapi.ProcPostMessageW.Call(s.hwnd, statusAppMsg, 0, 0)
+	if hwnd != 0 {
+		winapi.ProcPostMessageW.Call(hwnd, statusAppMsg, 0, 0)
 	}
+}
+
+func (s *Status) loop() {
+	var timer *time.Timer
+	var timerC <-chan time.Time
+	var busy string
+	reset := func() {
+		if timer == nil {
+			timer = time.NewTimer(busyDisplayDelay)
+			timerC = timer.C
+			return
+		}
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+		timer.Reset(busyDisplayDelay)
+	}
+	for {
+		select {
+		case <-s.done:
+			if timer != nil {
+				timer.Stop()
+			}
+			return
+		case cmd := <-s.ch:
+			if !cmd.busy {
+				busy = ""
+				if timer != nil {
+					timer.Stop()
+					timer = nil
+					timerC = nil
+				}
+				s.apply(cmd.text)
+				continue
+			}
+			busy = cmd.text
+			reset()
+		case <-timerC:
+			timer = nil
+			timerC = nil
+			if busy != "" {
+				s.apply(busy)
+			}
+		}
+	}
+}
+
+// SetText updates the displayed stable stage immediately.
+func (s *Status) SetText(text string) {
+	s.send(statusCmd{text: text})
+}
+
+// SetBusy reports a transient stage. It is only displayed if the stage lasts
+// long enough to be noticeable, so rapid scan cycles do not flicker the window.
+func (s *Status) SetBusy(text string) {
+	s.send(statusCmd{text: text, busy: true})
 }
 
 // Destroy closes the status window.
@@ -176,8 +271,14 @@ func (s *Status) Destroy() {
 	if active == s {
 		active = nil
 	}
-	winapi.ProcDestroyWindow.Call(s.hwnd)
+	close(s.done)
+	s.mu.Lock()
+	hwnd := s.hwnd
 	s.hwnd = 0
+	s.mu.Unlock()
+	if hwnd != 0 {
+		winapi.ProcDestroyWindow.Call(hwnd)
+	}
 	if s.font != 0 {
 		winapi.ProcDeleteObject.Call(s.font)
 		s.font = 0

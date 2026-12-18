@@ -9,9 +9,42 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 )
+
+const everythingCacheTTL = 5 * time.Second
+
+type everythingCacheEntry struct {
+	at    time.Time
+	paths []string
+}
+
+var (
+	everythingCacheMu sync.Mutex
+	everythingCache   = make(map[string]everythingCacheEntry)
+)
+
+func cachedEverythingSearch(esPath, name string) []string {
+	key := strings.ToLower(esPath) + "|" + strings.ToLower(name)
+	everythingCacheMu.Lock()
+	if e, ok := everythingCache[key]; ok && time.Since(e.at) < everythingCacheTTL {
+		everythingCacheMu.Unlock()
+		return e.paths
+	}
+	everythingCacheMu.Unlock()
+
+	paths := everythingSearch(esPath, name)
+
+	everythingCacheMu.Lock()
+	if len(everythingCache) >= 512 {
+		everythingCache = make(map[string]everythingCacheEntry)
+	}
+	everythingCache[key] = everythingCacheEntry{at: time.Now(), paths: paths}
+	everythingCacheMu.Unlock()
+	return paths
+}
 
 // EverythingDownloadURL is the page where Everything and its command-line
 // interface (es.exe) can be downloaded.
@@ -78,7 +111,7 @@ func EverythingCandidates(esPath string, w Window) []Candidate {
 	var out []Candidate
 	seen := make(map[string]bool)
 	for _, name := range names {
-		for _, p := range everythingSearch(esPath, name) {
+		for _, p := range cachedEverythingSearch(esPath, name) {
 			if !IsImagePath(p) || !isRegularFile(p) {
 				continue
 			}

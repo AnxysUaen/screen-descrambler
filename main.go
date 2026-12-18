@@ -37,7 +37,7 @@ import (
 
 const (
 	appTitle   = "屏幕解混淆"
-	appVersion = "1.2.0"
+	appVersion = "1.3.0"
 
 	timerID = 1
 )
@@ -388,6 +388,12 @@ func (a *App) setStatus(text string) {
 	}
 }
 
+func (a *App) setBusyStatus(text string) {
+	if a.statusWin != nil {
+		a.statusWin.SetBusy(text)
+	}
+}
+
 func (a *App) monitorLoop(ctx context.Context, gen uint64) {
 	interval := time.Duration(a.cfg.MonitorIntervalMs) * time.Millisecond
 	pollInterval := time.Duration(a.cfg.ShownPollIntervalMs) * time.Millisecond
@@ -422,7 +428,6 @@ func (a *App) monitorLoop(ctx context.Context, gen uint64) {
 		// cheaper. A periodic full scan still runs in case a second image
 		// appears elsewhere.
 		if shown && polls < maxROIPolls {
-			a.setStatus("已显示叠加层 · 正在检查图片区域")
 			region, err := roiCap.CaptureRegion(lastOriginX+lastRect.X, lastOriginY+lastRect.Y,
 				lastRect.W, lastRect.H)
 			if err == nil && hashBytes(region.Pixels) == lastSig {
@@ -433,9 +438,9 @@ func (a *App) monitorLoop(ctx context.Context, gen uint64) {
 		}
 
 		if shown {
-			a.setStatus("图片区域已变化 · 正在重新截屏…")
+			a.setBusyStatus("图片区域已变化 · 正在重新截屏…")
 		} else {
-			a.setStatus("正在截屏…")
+			a.setBusyStatus("正在截屏…")
 		}
 		shot, err := cap.Capture()
 		if err != nil {
@@ -479,11 +484,11 @@ const maxROIPolls = 20
 // scanShot looks for an obfuscated image in one frame and updates the overlay
 // state. It runs on the monitoring goroutine.
 func (a *App) scanShot(shot *capture.Screenshot, gen uint64, shown *bool, lastRect *detect.Rect, lastSig *uint64, cache *sourceProbeCache) {
-	a.setStatus("正在识别画面…")
+	a.setBusyStatus("正在识别画面…")
 	dets := detect.Find(shot, a.cfg)
 	strict := len(dets) > 0
 	if !strict && a.cfg.SourceFileLookup {
-		a.setStatus("正在识别疑似目标…")
+		a.setBusyStatus("正在识别疑似目标…")
 		dets = detect.FindRelaxed(shot, a.cfg)
 	}
 	if len(dets) == 0 {
@@ -525,7 +530,7 @@ func (a *App) scanShot(shot *capture.Screenshot, gen uint64, shown *bool, lastRe
 		key := sourceProbeKey{rect: d.Rect, sig: srcSig}
 		res, hit := cache.get(key)
 		if !hit {
-			a.setStatus("正在查找源文件…")
+			a.setBusyStatus("正在查找源文件…")
 			start := time.Now()
 			res = a.probeSource(shot, dets)
 			probeMs = time.Since(start).Milliseconds()
@@ -567,7 +572,7 @@ func (a *App) scanShot(shot *capture.Screenshot, gen uint64, shown *bool, lastRe
 		return
 	}
 
-	a.setStatus("正在解混淆画面…")
+	a.setBusyStatus("正在解混淆画面…")
 	dec, chosenScale, tv := decrypt.Approx(src, d.Rect.W, d.Rect.H,
 		a.cfg.DecryptRounds, a.cfg.ScaleCandidates)
 
@@ -619,11 +624,14 @@ func (a *App) probeSource(shot *capture.Screenshot, dets []detect.Detection) sou
 			return res
 		}
 		if a.esPath != "" && len(win.Titles) > 0 {
-			a.setStatus("正在用 Everything 搜索文件名…")
+			a.setBusyStatus("正在用 Everything 搜索文件名…")
 		}
 		if res, ok := a.trySourceCandidates(source.EverythingCandidates(a.esPath, win), d, crop); ok {
 			return res
 		}
+		// Do not leave the Everything busy label pending while the remaining
+		// fallbacks (cache scan, open handles, recent files) run.
+		a.setBusyStatus("正在查找源文件…")
 		if res, ok := a.trySourceCandidates(source.AppImageCandidates(win, d.Rect.W, d.Rect.H), d, crop); ok {
 			return res
 		}
@@ -657,7 +665,7 @@ func (a *App) trySourceCandidates(cands []source.Candidate, d detect.Detection, 
 	if len(cands) == 0 {
 		return sourceOverlay{}, false
 	}
-	a.setStatus("正在校验源文件…")
+	a.setBusyStatus("正在校验源文件…")
 	cropSig := source.ComputeBlockSignature(crop, d.Rect.W, d.Rect.H)
 	// Verify candidates in small prioritized batches. Decoding a full-size
 	// photo is by far the most expensive part of source probing; using several
