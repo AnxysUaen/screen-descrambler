@@ -425,6 +425,31 @@ func TestFindRelaxedCandidateWithoutStrictMatch(t *testing.T) {
 	}
 }
 
+func TestPrimaryBackgroundsSkipAbsentFallbacks(t *testing.T) {
+	stats := sampleBackgrounds(whiteCanvas(32, 32))
+	for _, bg := range primaryBackgrounds(stats, config.Default()) {
+		if colorDistance(bg, black) == 0 {
+			t.Fatalf("black fallback kept for an all-white screen: %+v", bg)
+		}
+	}
+}
+
+func TestFindLargeImageUsesSparsePrefilter(t *testing.T) {
+	orig := loadScreenshot(t, "../../testdata/original.png")
+	bigOrig := decrypt.Resize(orig.Pixels, orig.W, orig.H, 400, 300)
+	enc := decrypt.Scramble(bigOrig, 400, 300, 1)
+	shot := whiteCanvas(900, 600)
+	const x0, y0 = 200, 120
+	for y := 0; y < 300; y++ {
+		copy(shot.Pixels[((y0+y)*shot.W+x0)*4:((y0+y)*shot.W+x0+400)*4], enc[y*400*4:(y+1)*400*4])
+	}
+	dets := Find(shot, config.Default())
+	target := Rect{X: x0, Y: y0, W: 400, H: 300}
+	if len(dets) == 0 || dets[0].Rect != target {
+		t.Fatalf("large image not detected: %+v", dets)
+	}
+}
+
 func TestRankGapProfile(t *testing.T) {
 	orig := loadScreenshot(t, "../../testdata/original.png")
 	enc := loadScreenshot(t, "../../testdata/encrypted.png")

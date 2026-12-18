@@ -40,11 +40,29 @@ func BlockDiff(a []byte, aw, ah int, b []byte, bw, bh int) float64 {
 	return sum / count
 }
 
+// blockMean averages a block, sampling at most blockSample x blockSample
+// pixels. Candidate photos can be tens of megapixels; reading every pixel of
+// both images just to obtain a 16x16 comparison grid dominated the source
+// probe, while the coarse averages barely change for a bounded sample.
+const blockSample = 16
+
 func blockMean(pix []byte, w, x0, x1, y0, y1 int) (r, g, b, n float64) {
+	bw, bh := x1-x0, y1-y0
+	if bw <= 0 || bh <= 0 {
+		return 0, 0, 0, 0
+	}
+	sx := (bw + blockSample - 1) / blockSample
+	sy := (bh + blockSample - 1) / blockSample
+	if sx < 1 {
+		sx = 1
+	}
+	if sy < 1 {
+		sy = 1
+	}
 	var sr, sg, sb, sn float64
-	for y := y0; y < y1; y++ {
+	for y := y0; y < y1; y += sy {
 		row := y * w * 4
-		for x := x0; x < x1; x++ {
+		for x := x0; x < x1; x += sx {
 			i := row + x*4
 			sb += float64(pix[i])
 			sg += float64(pix[i+1])

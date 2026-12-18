@@ -290,8 +290,8 @@ func TestScanAppImagesAndAspectFilter(t *testing.T) {
 	if !entries[0].ori || filepath.Base(entries[0].path) != "a.png" {
 		t.Fatalf("Ori image not first: %+v", entries)
 	}
-	if entries[0].w != 240 || entries[0].h != 160 {
-		t.Fatalf("dimensions = %dx%d", entries[0].w, entries[0].h)
+	if w, h, ok := cachedImageSize(entries[0].path, entries[0].mod); !ok || w != 240 || h != 160 {
+		t.Fatalf("dimensions = %dx%d ok=%v", w, h, ok)
 	}
 	// 240x160 has aspect 1.5; a matching rectangle must find it.
 	got := appImageCandidates([]appCacheSpec{spec}, 240, 160)

@@ -10,6 +10,7 @@
 package detect
 
 import (
+	"runtime"
 	"sort"
 	"sync"
 
@@ -67,6 +68,11 @@ const (
 	// minDarkFallbackCoverage avoids adding a dark-background pass for a
 	// colour that only appears in a handful of pixels.
 	minDarkFallbackCoverage = 0.001
+	// minFallbackBackgroundCoverage skips a neutral fallback much in the same
+	// way: a colour that is not actually present on screen cannot form a
+	// useful background segmentation, and running the full-screen pass for it
+	// would only produce one huge bogus component that is expensive to test.
+	minFallbackBackgroundCoverage = 0.001
 	// minExtraBackgroundCoverage filters out incidental colours when extending
 	// the background search to arbitrary solid colours.
 	minExtraBackgroundCoverage = 0.002
@@ -175,13 +181,17 @@ func primaryBackgrounds(stats backgroundSamples, cfg config.Config) []bgColor {
 	}
 	// The tool page has a white background. Also try it when another colour
 	// dominates the screen (small browser window, desktop visible around it).
-	add(white)
+	if stats.whiteCoverage >= minFallbackBackgroundCoverage {
+		add(white)
+	}
 	// A blob image opened directly in a browser is often shown on Chrome's
 	// dark image-viewer backdrop (around RGB 14,14,14), or on a black page.
 	if stats.hasDarkGray {
 		add(stats.darkGray)
 	}
-	add(black)
+	if stats.blackCoverage >= minFallbackBackgroundCoverage {
+		add(black)
+	}
 	return bgs
 }
 
@@ -257,6 +267,16 @@ func tryBackgrounds(shot *capture.Screenshot, cfg config.Config, bgs []bgColor, 
 	return evaluateCandidates(shot, cfg, all, scoreThreshold, minSeam)
 }
 
+// Large candidate rectangles are first screened on a sparse subset of edges.
+// This rejects bogus "whole content area" candidates from background passes
+// cheaply; real hits then get the exact full-resolution score. The step must
+// be odd: stepping by 2 samples only one checkerboard parity, which aliases
+// with the Hilbert curve and badly underestimates the seam contrast.
+const (
+	fastEvalMinPixels = 256 * 256
+	fastEvalStep      = 3
+)
+
 // evaluateCandidates scores candidate rectangles with the Hilbert fingerprint
 // and returns the accepted ones, high-confidence first and then best score.
 func evaluateCandidates(shot *capture.Screenshot, cfg config.Config, cands []candidate, scoreThreshold, minSeam float64) []Detection {
@@ -268,6 +288,14 @@ func evaluateCandidates(shot *capture.Screenshot, cfg config.Config, cands []can
 		}
 		seen[c.rect] = true
 		ms := maskCache.get(c.rect.W, c.rect.H, cfg.SeamRankGap)
+		if int64(c.rect.W)*int64(c.rect.H) >= fastEvalMinPixels {
+			// Sampling has some variance, so only reject candidates clearly
+			// below the bar; borderline ones get the exact evaluation.
+			score, _, seamMean := evaluateStep(shot, c.rect, ms, fastEvalStep)
+			if seamMean < minSeam*0.5 || score < scoreThreshold*0.7 {
+				continue
+			}
+		}
 		score, pathMean, seamMean := evaluate(shot, c.rect, ms)
 		if seamMean >= minSeam && score >= scoreThreshold {
 			results = append(results, Detection{
@@ -355,6 +383,11 @@ type backgroundSamples struct {
 	dominant    bgColor
 	darkGray    bgColor
 	hasDarkGray bool
+	// whiteCoverage and blackCoverage are the shares of sampled pixels near
+	// pure white / pure black. They decide whether the neutral fallbacks are
+	// worth a full segmentation pass.
+	whiteCoverage float64
+	blackCoverage float64
 	// topColors are the most frequent quantised colours, sorted by coverage.
 	// They are used to extend background detection to arbitrary solid colours.
 	topColors []bgColor
@@ -429,6 +462,9 @@ func sampleBackgrounds(shot *capture.Screenshot) backgroundSamples {
 	}
 	dominant := top[0]
 	out.dominant = binToBG(dominant.bin, float64(dominant.count)/float64(total))
+	const whiteBin = (31 << 10) | (31 << 5) | 31
+	out.whiteCoverage = float64(hist[whiteBin]) / float64(total)
+	out.blackCoverage = float64(hist[0]) / float64(total)
 	out.topColors = make([]bgColor, 0, len(top))
 	for _, t := range top {
 		out.topColors = append(out.topColors, binToBG(t.bin, float64(t.count)/float64(total)))
@@ -508,19 +544,49 @@ func releaseStack(s []stackEntry) {
 	}
 }
 
-// findCandidates labels non-background pixels and returns the bounding boxes
-// of the largest connected components.
-//
-// This is the hottest path of the monitor. The mask and BFS stack are reused
-// via sync.Pool, and the BFS carries x/y coordinates so that it does not need
-// an integer division/modulo for every visited pixel.
-func findCandidates(shot *capture.Screenshot, cfg config.Config, bg bgColor) []candidate {
+const (
+	parallelFillMinPixels = 1 << 18
+	maxFillWorkers        = 8
+)
+
+// fillMask marks pixels that differ from bg by more than tol. The per-row
+// comparison is embarrassingly parallel, so large screens are split into row
+// bands; without this the per-pixel distance loop dominates detection time.
+func fillMask(mask []uint8, shot *capture.Screenshot, bg bgColor, tol int) {
 	w, h := shot.W, shot.H
-	n := w * h
-	mask := acquireMask(n)
-	defer releaseMask(mask)
-	tol := cfg.BackgroundTolerance
-	for y := 0; y < h; y++ {
+	workers := 1
+	if w*h >= parallelFillMinPixels {
+		workers = runtime.GOMAXPROCS(0)
+		if workers > maxFillWorkers {
+			workers = maxFillWorkers
+		}
+		if workers > h {
+			workers = h
+		}
+	}
+	if workers <= 1 {
+		fillMaskRows(mask, shot, bg, tol, 0, h)
+		return
+	}
+	rowsPer := (h + workers - 1) / workers
+	var wg sync.WaitGroup
+	for y0 := 0; y0 < h; y0 += rowsPer {
+		y1 := y0 + rowsPer
+		if y1 > h {
+			y1 = h
+		}
+		wg.Add(1)
+		go func(y0, y1 int) {
+			defer wg.Done()
+			fillMaskRows(mask, shot, bg, tol, y0, y1)
+		}(y0, y1)
+	}
+	wg.Wait()
+}
+
+func fillMaskRows(mask []uint8, shot *capture.Screenshot, bg bgColor, tol, y0, y1 int) {
+	w := shot.W
+	for y := y0; y < y1; y++ {
 		row := y * w * 4
 		out := y * w
 		for x := 0; x < w; x++ {
@@ -535,6 +601,20 @@ func findCandidates(shot *capture.Screenshot, cfg config.Config, bg bgColor) []c
 			}
 		}
 	}
+}
+
+// findCandidates labels non-background pixels and returns the bounding boxes
+// of the largest connected components.
+//
+// This is the hottest path of the monitor. The mask and BFS stack are reused
+// via sync.Pool, and the BFS carries x/y coordinates so that it does not need
+// an integer division/modulo for every visited pixel.
+func findCandidates(shot *capture.Screenshot, cfg config.Config, bg bgColor) []candidate {
+	w, h := shot.W, shot.H
+	n := w * h
+	mask := acquireMask(n)
+	defer releaseMask(mask)
+	fillMask(mask, shot, bg, cfg.BackgroundTolerance)
 
 	minW, minH := cfg.MinImageWidth, cfg.MinImageHeight
 	minPixels := (minW * minH) / 8

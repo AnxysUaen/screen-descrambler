@@ -31,10 +31,11 @@ func appImageCandidates(specs []appCacheSpec, rectW, rectH int) []Candidate {
 	seen := make(map[string]bool)
 	for _, spec := range specs {
 		for _, e := range cachedAppImages(spec) {
-			if e.w <= 0 || e.h <= 0 {
+			w, h, ok := cachedImageSize(e.path, e.mod)
+			if !ok || w <= 0 || h <= 0 {
 				continue
 			}
-			ar := float64(e.w) / float64(e.h)
+			ar := float64(w) / float64(h)
 			if math.Abs(ar-rectAR) > rectAR*0.02 {
 				continue
 			}
@@ -95,7 +96,40 @@ type appImageEntry struct {
 	path string
 	mod  time.Time
 	ori  bool
+}
+
+type imageSizeCacheEntry struct {
+	mod  time.Time
 	w, h int
+	ok   bool
+}
+
+var (
+	imageSizeMu    sync.Mutex
+	imageSizeCache = make(map[string]imageSizeCacheEntry)
+)
+
+// cachedImageSize returns the header dimensions of path, remembering them per
+// modification time. Candidate lists are re-evaluated on every probe, so this
+// avoids reopening every cached image and decoding its header again.
+func cachedImageSize(path string, mod time.Time) (w, h int, ok bool) {
+	imageSizeMu.Lock()
+	if e, hit := imageSizeCache[path]; hit && e.mod.Equal(mod) {
+		imageSizeMu.Unlock()
+		return e.w, e.h, e.ok
+	}
+	imageSizeMu.Unlock()
+
+	w, h, err := ImageSize(path)
+	ok = err == nil
+
+	imageSizeMu.Lock()
+	if len(imageSizeCache) >= 4096 {
+		imageSizeCache = make(map[string]imageSizeCacheEntry)
+	}
+	imageSizeCache[path] = imageSizeCacheEntry{mod: mod, w: w, h: h, ok: ok}
+	imageSizeMu.Unlock()
+	return w, h, ok
 }
 
 type appImageIndexEntry struct {
@@ -160,16 +194,10 @@ func scanAppImages(spec appCacheSpec) []appImageEntry {
 		if err != nil {
 			return nil
 		}
-		w, h, err := ImageSize(path)
-		if err != nil {
-			return nil
-		}
 		entries = append(entries, appImageEntry{
 			path: path,
 			mod:  info.ModTime(),
 			ori:  strings.Contains(lower, `\ori\`),
-			w:    w,
-			h:    h,
 		})
 		return nil
 	})

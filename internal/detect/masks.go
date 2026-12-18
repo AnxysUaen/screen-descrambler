@@ -115,7 +115,17 @@ func (c *maskCacheStore) get(w, h, gap int) *maskSet {
 // evaluate computes the seam/path contrast for rect. It only looks at colour
 // data; alpha is ignored.
 func evaluate(shot *capture.Screenshot, rect Rect, ms *maskSet) (score, pathMean, seamMean float64) {
+	return evaluateStep(shot, rect, ms, 1)
+}
+
+// evaluateStep is evaluate with a sampling step over rows and columns. A step
+// above 1 inspects only a fraction of the edges and is used as a cheap
+// pre-filter for very large candidate rectangles before the exact pass.
+func evaluateStep(shot *capture.Screenshot, rect Rect, ms *maskSet, step int) (score, pathMean, seamMean float64) {
 	w, h := rect.W, rect.H
+	if step < 1 {
+		step = 1
+	}
 	if w < 2 || h < 2 || ms == nil || ms.w != w || ms.h != h {
 		return 0, 0, 0
 	}
@@ -128,10 +138,10 @@ func evaluate(shot *capture.Screenshot, rect Rect, ms *maskSet) (score, pathMean
 	var pSum, sSum uint64
 	var pN, sN uint64
 
-	for y := 0; y < h; y++ {
+	for y := 0; y < h; y += step {
 		row := (rect.Y+y)*stride + rect.X*4
 		hrow := ms.horiz[y*(w-1) : y*(w-1)+(w-1)]
-		for x := 0; x < w-1; x++ {
+		for x := 0; x < w-1; x += step {
 			c := hrow[x]
 			if c == 0 {
 				continue
@@ -151,7 +161,7 @@ func evaluate(shot *capture.Screenshot, rect Rect, ms *maskSet) (score, pathMean
 		if y < h-1 {
 			vrow := ms.vert[y*w : y*w+w]
 			nrow := row + stride
-			for x := 0; x < w; x++ {
+			for x := 0; x < w; x += step {
 				c := vrow[x]
 				if c == 0 {
 					continue

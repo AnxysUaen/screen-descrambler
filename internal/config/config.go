@@ -23,6 +23,7 @@ import (
 // first start.
 const (
 	DefaultMonitorIntervalMs      = 1000
+	DefaultShownPollIntervalMs    = 250
 	DefaultDecryptRounds          = 1
 	DefaultAutoStart              = true
 	DefaultDetectThreshold        = 1.7
@@ -44,8 +45,14 @@ var DefaultScaleCandidates = []float64{1.0, 1.5, 2.0, 2.5, 3.0}
 
 // Config mirrors config.json.
 type Config struct {
-	// MonitorIntervalMs is the pause between two screen scans, in milliseconds.
+	// MonitorIntervalMs is the pause between two full screen scans, in
+	// milliseconds.
 	MonitorIntervalMs int `json:"monitor_interval_ms"`
+	// ShownPollIntervalMs is the pause between cheap polls of the region
+	// covered by the overlay while it is visible. A changed region triggers a
+	// full scan; an unchanged one keeps the overlay without analyzing the rest
+	// of the screen. Set it >= monitor_interval_ms to disable fast polling.
+	ShownPollIntervalMs int `json:"shown_poll_interval_ms"`
 	// DecryptRounds is how many times the inverse rotation is applied. Leave it
 	// at 1 for an image that was obfuscated once; set it to N if the image went
 	// through the "混淆" operation N times in a row.
@@ -87,6 +94,7 @@ type Config struct {
 func Default() Config {
 	return Config{
 		MonitorIntervalMs:      DefaultMonitorIntervalMs,
+		ShownPollIntervalMs:    DefaultShownPollIntervalMs,
 		DecryptRounds:          DefaultDecryptRounds,
 		AutoStart:              DefaultAutoStart,
 		DetectThreshold:        DefaultDetectThreshold,
@@ -182,6 +190,12 @@ func (c *Config) Normalize() {
 	}
 	if c.MonitorIntervalMs > 3_600_000 {
 		c.MonitorIntervalMs = 3_600_000
+	}
+	if c.ShownPollIntervalMs < 50 {
+		c.ShownPollIntervalMs = DefaultShownPollIntervalMs
+	}
+	if c.ShownPollIntervalMs > 3_600_000 {
+		c.ShownPollIntervalMs = 3_600_000
 	}
 	if c.DecryptRounds < 1 {
 		c.DecryptRounds = DefaultDecryptRounds

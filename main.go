@@ -164,8 +164,8 @@ func main() {
 	app.initLogging()
 
 	log.Printf("%s %s starting; config=%s", appTitle, appVersion, cfgPath)
-	log.Printf("monitor interval=%dms rounds=%d auto_start=%v threshold=%.2f gap=%d",
-		cfg.MonitorIntervalMs, cfg.DecryptRounds, cfg.AutoStart, cfg.DetectThreshold, cfg.SeamRankGap)
+	log.Printf("monitor interval=%dms poll=%dms rounds=%d auto_start=%v threshold=%.2f gap=%d",
+		cfg.MonitorIntervalMs, cfg.ShownPollIntervalMs, cfg.DecryptRounds, cfg.AutoStart, cfg.DetectThreshold, cfg.SeamRankGap)
 
 	if err := app.initWindow(); err != nil {
 		app.fatal("创建消息窗口失败", err)
@@ -284,15 +284,20 @@ func (a *App) stopMonitoring() {
 
 func (a *App) monitorLoop(ctx context.Context, gen uint64) {
 	interval := time.Duration(a.cfg.MonitorIntervalMs) * time.Millisecond
+	pollInterval := time.Duration(a.cfg.ShownPollIntervalMs) * time.Millisecond
 	timer := time.NewTimer(0)
 	defer timer.Stop()
 
 	cap := capture.New()
 	defer cap.Close()
+	roiCap := capture.New()
+	defer roiCap.Close()
 
 	var shown bool
 	var lastRect detect.Rect
 	var lastSig uint64
+	var lastOriginX, lastOriginY int
+	var polls int
 	var lastFrameHash uint64
 	haveFrameHash := false
 	probeCache := newSourceProbeCache()
@@ -304,12 +309,29 @@ func (a *App) monitorLoop(ctx context.Context, gen uint64) {
 		case <-timer.C:
 		}
 
+		// While an overlay is visible, first poll only the detected rectangle.
+		// If its pixels are unchanged the overlay is still valid, so there is
+		// no reason to capture or analyze the whole desktop. This makes both
+		// steady-state monitoring and noticing that the image was closed much
+		// cheaper. A periodic full scan still runs in case a second image
+		// appears elsewhere.
+		if shown && polls < maxROIPolls {
+			region, err := roiCap.CaptureRegion(lastOriginX+lastRect.X, lastOriginY+lastRect.Y,
+				lastRect.W, lastRect.H)
+			if err == nil && hashBytes(region.Pixels) == lastSig {
+				polls++
+				timer.Reset(pollInterval)
+				continue
+			}
+		}
+
 		shot, err := cap.Capture()
 		if err != nil {
 			log.Printf("capture: %v", err)
 			timer.Reset(interval)
 			continue
 		}
+		lastOriginX, lastOriginY = shot.OriginX, shot.OriginY
 
 		// Capturing is relatively cheap; whole-screen detection is not. If the
 		// frame is pixel-identical to the previous scan there is nothing new to
@@ -318,6 +340,7 @@ func (a *App) monitorLoop(ctx context.Context, gen uint64) {
 		// the underlying frame from this comparison.
 		frameHash := hashBytes(shot.Pixels)
 		if haveFrameHash && frameHash == lastFrameHash {
+			polls = 0
 			timer.Reset(interval)
 			continue
 		}
@@ -325,9 +348,19 @@ func (a *App) monitorLoop(ctx context.Context, gen uint64) {
 		haveFrameHash = true
 
 		a.scanShot(shot, gen, &shown, &lastRect, &lastSig, probeCache)
-		timer.Reset(interval)
+		polls = 0
+		if shown {
+			timer.Reset(pollInterval)
+		} else {
+			timer.Reset(interval)
+		}
 	}
 }
+
+// maxROIPolls bounds how many consecutive cheap region polls run before a
+// full-screen scan is forced, so an overlay that stays put does not hide a
+// newly opened image elsewhere forever.
+const maxROIPolls = 20
 
 // scanShot looks for an obfuscated image in one frame and updates the overlay
 // state. It runs on the monitoring goroutine.

@@ -142,6 +142,31 @@ func (c *Capturer) Capture() (*Screenshot, error) {
 	}, nil
 }
 
+// CaptureRegion copies a single rectangle of the virtual desktop into a
+// reusable DIB. x and y are virtual-screen coordinates, the same ones BitBlt
+// uses for a full capture. It lets the monitor poll a known overlay region
+// cheaply without grabbing the whole desktop.
+func (c *Capturer) CaptureRegion(x, y, w, h int) (*Screenshot, error) {
+	if w <= 0 || h <= 0 {
+		return nil, fmt.Errorf("invalid capture region %dx%d", w, h)
+	}
+	if err := c.ensure(w, h); err != nil {
+		return nil, err
+	}
+	r, _, err := winapi.ProcBitBlt.Call(c.hdcMem, 0, 0, uintptr(w), uintptr(h),
+		c.hdcScreen, uintptr(x), uintptr(y), uintptr(winapi.SRCCOPY))
+	if r == 0 {
+		return nil, fmt.Errorf("BitBlt region failed: %w", err)
+	}
+	return &Screenshot{
+		Pixels:  c.pixels,
+		W:       w,
+		H:       h,
+		OriginX: x,
+		OriginY: y,
+	}, nil
+}
+
 // RGB returns the colour of pixel (x,y) in the screenshot's own coordinates.
 func (s *Screenshot) RGB(x, y int) (r, g, b byte) {
 	i := (y*s.W + x) * 4

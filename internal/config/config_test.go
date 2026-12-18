@@ -72,11 +72,11 @@ func TestScaleCandidatesNormalized(t *testing.T) {
 }
 
 func TestNormalizeClamps(t *testing.T) {
-	c := Config{MonitorIntervalMs: 1, DecryptRounds: 0, DetectThreshold: 0.5, SeamRankGap: 1,
+	c := Config{MonitorIntervalMs: 1, ShownPollIntervalMs: 1, DecryptRounds: 0, DetectThreshold: 0.5, SeamRankGap: 1,
 		MinImageWidth: 1, MinImageHeight: 1, BackgroundTolerance: 9999, MinBackgroundCoverage: 2,
 		RelaxedDetectThreshold: 0.1}
 	c.Normalize()
-	if c.MonitorIntervalMs < 50 || c.DecryptRounds < 1 || c.DetectThreshold <= 1 ||
+	if c.MonitorIntervalMs < 50 || c.ShownPollIntervalMs < 50 || c.DecryptRounds < 1 || c.DetectThreshold <= 1 ||
 		c.SeamRankGap < 2 || c.MinImageWidth < 8 || c.MinImageHeight < 8 ||
 		c.BackgroundTolerance > 255 || c.MinBackgroundCoverage > 1 {
 		t.Fatalf("values not clamped: %+v", c)
