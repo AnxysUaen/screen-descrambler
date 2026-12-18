@@ -22,8 +22,8 @@ import (
 // Default values for every option. They are also what gets written to disk on
 // first start.
 const (
-	DefaultMonitorIntervalMs      = 1000
-	DefaultShownPollIntervalMs    = 250
+	DefaultMonitorIntervalMs      = 50
+	DefaultShownPollIntervalMs    = 50
 	DefaultDecryptRounds          = 1
 	DefaultAutoStart              = true
 	DefaultDetectThreshold        = 1.7

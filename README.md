@@ -65,8 +65,8 @@ go build -trimpath -ldflags "-H=windowsgui -s -w" -o dist\screen-descrambler.exe
 
 ```json
 {
-  "monitor_interval_ms": 1000,
-  "shown_poll_interval_ms": 250,
+  "monitor_interval_ms": 50,
+  "shown_poll_interval_ms": 50,
   "decrypt_rounds": 1,
   "auto_start": true,
   "detect_threshold": 1.7,
@@ -83,8 +83,8 @@ go build -trimpath -ldflags "-H=windowsgui -s -w" -o dist\screen-descrambler.exe
 
 | 字段 | 默认 | 说明 |
 | --- | --- | --- |
-| `monitor_interval_ms` | `1000` | 两次全屏扫描之间的间隔（毫秒），最小 50 |
-| `shown_poll_interval_ms` | `250` | 叠加层显示期间，只轮询已检测区域的间隔（毫秒），最小 50。区域没变就不做全屏扫描；区域变化才触发全屏扫描。设为大于等于 `monitor_interval_ms` 可关闭快速轮询 |
+| `monitor_interval_ms` | `50` | 两次全屏扫描之间的间隔（毫秒），最小 50。默认取最小值以优先保证响应速度，CPU 占用较高时可调大 |
+| `shown_poll_interval_ms` | `50` | 叠加层显示期间，只轮询已检测区域的间隔（毫秒），最小 50。区域没变就不做全屏扫描；区域变化才触发全屏扫描。设为大于等于 `monitor_interval_ms` 可关闭快速轮询 |
 | `decrypt_rounds` | `1` | 解混淆次数。页面里点了几次「混淆」，这里就填几；内部会把多次旋转合并为 `rounds * offset mod N` |
 | `auto_start` | `true` | 启动后是否自动开始监测 |
 | `detect_threshold` | `1.7` | 接缝边（Hilbert 秩差 ≥ `seam_rank_gap`）平均色差与曲线邻边平均色差之比的最低阈值；小于等于 1 或大于 50 会被重置 |
@@ -152,7 +152,7 @@ go build -trimpath -ldflags "-H=windowsgui -s -w" -o dist\screen-descrambler.exe
 
 - 常见背景（主色/白底）直接命中时约 **8–10 ms/次**（主要优化前约 77 ms/次；900×600 的测试截图约 6 ms，深色查看器背景约 8 ms）
 - 一次全屏截屏约 **40 ms**（复用 DIB 内存、GDI 对象与像素缓冲区；优化前每帧要分配并转换约 19 MB）
-- 叠加层显示期间只截取图片区域并计算哈希，约 **几毫秒/次**，默认每 250 ms 轮询一次
+- 叠加层显示期间只截取图片区域并计算哈希，约 **几毫秒/次**，默认每 50 ms 轮询一次
 - 半尺寸缩略图的缩放候选解密（5 个倍率）约 **8 ms**
 - 识别只在整帧像素发生变化或图片区域变化时进行；图片未变化而屏幕其他区域变化时，解混淆结果会被复用
 
@@ -166,7 +166,7 @@ go build -trimpath -ldflags "-H=windowsgui -s -w" -o dist\screen-descrambler.exe
 - 多路候选背景（主背景色、白底、深色/黑底回退、额外纯色）并行搜索；额外纯色和边缘回退只在常见背景没有高置信结果时运行
 - 边缘回退复用水平/垂直边缘统计，并用上下边跨度、侧边连续性和指纹校验压缩候选数量
 - 整帧哈希跳过未变化画面；图片区域哈希跳过重复解混淆
-- 叠加层显示期间轮询图片区域，区域不变就不做全屏扫描；图片消失或移动时在下一个轮询周期（默认 250 ms）触发全屏识别并隐藏叠加层
+- 叠加层显示期间轮询图片区域，区域不变就不做全屏扫描；图片消失或移动时在下一个轮询周期（默认 50 ms）触发全屏识别并隐藏叠加层
 - 查看器缓存目录扫描不再对每个文件读取图片头，候选尺寸按需读取并缓存；与屏幕裁切的分块比较对超大图做有界抽样，避免为 16×16 的均值网格遍历数千万像素
 - 原生网格解密已经明显变平滑时，跳过缩放候选搜索；缩放候选限制最大像素数，避免对超大图做无谓的高倍率重采样
 
