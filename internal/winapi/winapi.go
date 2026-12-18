@@ -65,6 +65,11 @@ var (
 	ProcEnumWindows                   = User32.NewProc("EnumWindows")
 	ProcGetWindowTextLengthW          = User32.NewProc("GetWindowTextLengthW")
 	ProcGetWindowTextW                = User32.NewProc("GetWindowTextW")
+	ProcBeginPaint                    = User32.NewProc("BeginPaint")
+	ProcEndPaint                      = User32.NewProc("EndPaint")
+	ProcDrawTextW                     = User32.NewProc("DrawTextW")
+	ProcInvalidateRect                = User32.NewProc("InvalidateRect")
+	ProcSetWindowRgn                  = User32.NewProc("SetWindowRgn")
 )
 
 // gdi32
@@ -77,6 +82,11 @@ var (
 	ProcDeleteDC               = Gdi32.NewProc("DeleteDC")
 	ProcBitBlt                 = Gdi32.NewProc("BitBlt")
 	ProcGetDIBits              = Gdi32.NewProc("GetDIBits")
+	ProcCreateSolidBrush       = Gdi32.NewProc("CreateSolidBrush")
+	ProcCreateFontW            = Gdi32.NewProc("CreateFontW")
+	ProcCreateRoundRectRgn     = Gdi32.NewProc("CreateRoundRectRgn")
+	ProcSetBkMode              = Gdi32.NewProc("SetBkMode")
+	ProcSetTextColor           = Gdi32.NewProc("SetTextColor")
 )
 
 // shell32
@@ -162,17 +172,25 @@ const (
 var HWND_TOPMOST = ^uintptr(0)
 
 const (
-	WM_NULL          = 0x0000
-	WM_DESTROY       = 0x0002
-	WM_CLOSE         = 0x0010
-	WM_NCHITTEST     = 0x0084
-	WM_TIMER         = 0x0113
-	WM_COMMAND       = 0x0111
-	WM_LBUTTONDBLCLK = 0x0203
-	WM_RBUTTONUP     = 0x0205
-	WM_CONTEXTMENU   = 0x007B
-	WM_APP           = 0x8000
-	HTTRANSPARENT    = -1
+	WM_NULL            = 0x0000
+	WM_DESTROY         = 0x0002
+	WM_PAINT           = 0x000F
+	WM_CLOSE           = 0x0010
+	WM_NCHITTEST       = 0x0084
+	WM_NCLBUTTONDBLCLK = 0x00A3
+	WM_TIMER           = 0x0113
+	WM_COMMAND         = 0x0111
+	WM_LBUTTONDBLCLK   = 0x0203
+	WM_RBUTTONUP       = 0x0205
+	WM_CONTEXTMENU     = 0x007B
+	WM_APP             = 0x8000
+	HTTRANSPARENT      = -1
+	HTCAPTION          = 2
+	DT_CENTER          = 0x0001
+	DT_VCENTER         = 0x0004
+	DT_SINGLELINE      = 0x0020
+	DT_END_ELLIPSIS    = 0x8000
+	TRANSPARENT        = 1
 )
 
 const (
@@ -271,6 +289,15 @@ type SIZE struct {
 
 type RECT struct {
 	Left, Top, Right, Bottom int32
+}
+
+type PAINTSTRUCT struct {
+	Hdc         uintptr
+	FErase      int32
+	RcPaint     RECT
+	FRestore    int32
+	FIncUpdate  int32
+	RgbReserved [32]byte
 }
 
 type MSG struct {

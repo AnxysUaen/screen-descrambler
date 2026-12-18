@@ -36,6 +36,10 @@ func FindEverythingCLI() string {
 			add(dir, "Programs", "Everything", "es.exe")
 		}
 	}
+	if local := os.Getenv("LOCALAPPDATA"); local != "" {
+		// Installed through winget: Everything's CLI exposes an es.exe link here.
+		add(local, "Microsoft", "WinGet", "Links", "es.exe")
+	}
 	if exe, err := os.Executable(); err == nil {
 		add(filepath.Dir(exe), "es.exe")
 	}
@@ -95,8 +99,10 @@ func EverythingCandidates(esPath string, w Window) []Candidate {
 func everythingSearch(esPath, name string) []string {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	query := `wfn:"` + strings.ReplaceAll(name, `"`, `\"`) + `"`
-	cmd := exec.CommandContext(ctx, esPath, "-full-path", "-n", "50", query)
+	// ES 1.1 treats quotes and the wfn: function inconsistently (quoted names
+	// can return no results at all), so pass the bare file name as the search
+	// text and rely on parseEverythingPaths for the exact whole-name match.
+	cmd := exec.CommandContext(ctx, esPath, "-full-path", "-n", "50", name)
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: 0x08000000}
 	out, err := cmd.Output()
 	if err != nil {

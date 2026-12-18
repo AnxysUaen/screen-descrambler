@@ -31,6 +31,7 @@ import (
 	"screen-descrambler/internal/detect"
 	"screen-descrambler/internal/overlay"
 	"screen-descrambler/internal/source"
+	"screen-descrambler/internal/status"
 	"screen-descrambler/internal/winapi"
 )
 
@@ -197,6 +198,7 @@ type App struct {
 	logFile     *os.File
 	verifyCache *sourceVerifyCache
 	esPath      string
+	statusWin   *status.Status
 
 	hInst uintptr
 	hwnd  uintptr
@@ -265,6 +267,11 @@ func main() {
 	}
 	app.overlay = ov
 	log.Printf("overlay capture-excluded=%v", ov.CaptureExcluded())
+	if st, err := status.New(); err != nil {
+		log.Printf("status window: %v", err)
+	} else {
+		app.statusWin = st
+	}
 
 	if err := app.initTray(); err != nil {
 		// A common cause in sandboxed/restricted build folders is that Windows
@@ -281,12 +288,16 @@ func main() {
 		app.startMonitoring()
 	} else {
 		app.setTooltip(appTitle + " - 已停止")
+		app.setStatus("已停止监控")
 	}
 
 	app.messageLoop()
 
 	app.stopMonitoring()
 	app.removeTray()
+	if app.statusWin != nil {
+		app.statusWin.Destroy()
+	}
 	if app.overlay != nil {
 		app.overlay.Destroy()
 	}
@@ -347,6 +358,7 @@ func (a *App) startMonitoring() {
 	a.cancel = cancel
 	a.monitoring.Store(true)
 	a.setTooltip(appTitle + " - 监测中")
+	a.setStatus("监控中 · 准备扫描")
 	log.Printf("monitoring started (gen=%d)", gen)
 	go a.monitorLoop(ctx, gen)
 }
@@ -366,7 +378,14 @@ func (a *App) stopMonitoring() {
 		a.overlay.Hide()
 	}
 	a.setTooltip(appTitle + " - 已停止")
+	a.setStatus("已停止监控")
 	log.Printf("monitoring stopped")
+}
+
+func (a *App) setStatus(text string) {
+	if a.statusWin != nil {
+		a.statusWin.SetText(text)
+	}
 }
 
 func (a *App) monitorLoop(ctx context.Context, gen uint64) {
@@ -403,6 +422,7 @@ func (a *App) monitorLoop(ctx context.Context, gen uint64) {
 		// cheaper. A periodic full scan still runs in case a second image
 		// appears elsewhere.
 		if shown && polls < maxROIPolls {
+			a.setStatus("已显示叠加层 · 正在检查图片区域")
 			region, err := roiCap.CaptureRegion(lastOriginX+lastRect.X, lastOriginY+lastRect.Y,
 				lastRect.W, lastRect.H)
 			if err == nil && hashBytes(region.Pixels) == lastSig {
@@ -412,9 +432,15 @@ func (a *App) monitorLoop(ctx context.Context, gen uint64) {
 			}
 		}
 
+		if shown {
+			a.setStatus("图片区域已变化 · 正在重新截屏…")
+		} else {
+			a.setStatus("正在截屏…")
+		}
 		shot, err := cap.Capture()
 		if err != nil {
 			log.Printf("capture: %v", err)
+			a.setStatus("截屏失败 · 稍后重试")
 			timer.Reset(interval)
 			continue
 		}
@@ -428,6 +454,7 @@ func (a *App) monitorLoop(ctx context.Context, gen uint64) {
 		frameHash := hashBytes(shot.Pixels)
 		if haveFrameHash && frameHash == lastFrameHash {
 			polls = 0
+			a.setStatus("监控中 · 等待画面变化")
 			timer.Reset(interval)
 			continue
 		}
@@ -452,9 +479,11 @@ const maxROIPolls = 20
 // scanShot looks for an obfuscated image in one frame and updates the overlay
 // state. It runs on the monitoring goroutine.
 func (a *App) scanShot(shot *capture.Screenshot, gen uint64, shown *bool, lastRect *detect.Rect, lastSig *uint64, cache *sourceProbeCache) {
+	a.setStatus("正在识别画面…")
 	dets := detect.Find(shot, a.cfg)
 	strict := len(dets) > 0
 	if !strict && a.cfg.SourceFileLookup {
+		a.setStatus("正在识别疑似目标…")
 		dets = detect.FindRelaxed(shot, a.cfg)
 	}
 	if len(dets) == 0 {
@@ -463,6 +492,7 @@ func (a *App) scanShot(shot *capture.Screenshot, gen uint64, shown *bool, lastRe
 			*shown = false
 			log.Printf("overlay hidden: image no longer detected")
 		}
+		a.setStatus("未检测到目标图片 · 等待变化")
 		return
 	}
 
@@ -476,6 +506,7 @@ func (a *App) scanShot(shot *capture.Screenshot, gen uint64, shown *bool, lastRe
 			}
 			crop := shot.Crop(cand.Rect.X, cand.Rect.Y, cand.Rect.W, cand.Rect.H)
 			if hashBytes(crop) == *lastSig {
+				a.setStatus("已显示叠加层 · 监控中")
 				return
 			}
 			break
@@ -494,6 +525,7 @@ func (a *App) scanShot(shot *capture.Screenshot, gen uint64, shown *bool, lastRe
 		key := sourceProbeKey{rect: d.Rect, sig: srcSig}
 		res, hit := cache.get(key)
 		if !hit {
+			a.setStatus("正在查找源文件…")
 			start := time.Now()
 			res = a.probeSource(shot, dets)
 			probeMs = time.Since(start).Milliseconds()
@@ -513,6 +545,7 @@ func (a *App) scanShot(shot *capture.Screenshot, gen uint64, shown *bool, lastRe
 			*shown = true
 			*lastRect = res.detectRect
 			*lastSig = res.detectSig
+			a.setStatus("已显示叠加层 · 监控中")
 			log.Printf("detected rect=(%d,%d %dx%d) score=%.2f path=%.2f seam=%.2f source=%s via=%s native=%dx%d overlay=(%d,%d %dx%d) sourceScore=%.2f sourcePath=%.2f sourceSeam=%.2f probe=%dms",
 				res.detectRect.X, res.detectRect.Y, res.detectRect.W, res.detectRect.H,
 				res.score, res.screenPath, res.screenSeam,
@@ -530,9 +563,11 @@ func (a *App) scanShot(shot *capture.Screenshot, gen uint64, shown *bool, lastRe
 		}
 		log.Printf("suspected rect=(%d,%d %dx%d) score=%.2f path=%.2f seam=%.2f rejected: no verifiable source file probe=%dms",
 			d.Rect.X, d.Rect.Y, d.Rect.W, d.Rect.H, d.Score, d.PathMean, d.SeamMean, probeMs)
+		a.setStatus("已排除疑似目标 · 等待变化")
 		return
 	}
 
+	a.setStatus("正在解混淆画面…")
 	dec, chosenScale, tv := decrypt.Approx(src, d.Rect.W, d.Rect.H,
 		a.cfg.DecryptRounds, a.cfg.ScaleCandidates)
 
@@ -549,6 +584,7 @@ func (a *App) scanShot(shot *capture.Screenshot, gen uint64, shown *bool, lastRe
 	*shown = true
 	*lastRect = d.Rect
 	*lastSig = srcSig
+	a.setStatus("已显示叠加层 · 监控中")
 	log.Printf("detected rect=(%d,%d %dx%d) score=%.2f path=%.2f seam=%.2f scale=%.2f tv=%.2f",
 		d.Rect.X, d.Rect.Y, d.Rect.W, d.Rect.H, d.Score, d.PathMean, d.SeamMean, chosenScale, tv)
 }
@@ -581,6 +617,9 @@ func (a *App) probeSource(shot *capture.Screenshot, dets []detect.Detection) sou
 		}
 		if res, ok := a.trySourceCandidates(specific, d, crop); ok {
 			return res
+		}
+		if a.esPath != "" && len(win.Titles) > 0 {
+			a.setStatus("正在用 Everything 搜索文件名…")
 		}
 		if res, ok := a.trySourceCandidates(source.EverythingCandidates(a.esPath, win), d, crop); ok {
 			return res
@@ -618,6 +657,7 @@ func (a *App) trySourceCandidates(cands []source.Candidate, d detect.Detection, 
 	if len(cands) == 0 {
 		return sourceOverlay{}, false
 	}
+	a.setStatus("正在校验源文件…")
 	cropSig := source.ComputeBlockSignature(crop, d.Rect.W, d.Rect.H)
 	// Verify candidates in small prioritized batches. Decoding a full-size
 	// photo is by far the most expensive part of source probing; using several
