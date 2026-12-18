@@ -388,6 +388,43 @@ func TestDecryptFromScreenshotRestoresImage(t *testing.T) {
 	}
 }
 
+func TestScoreImage(t *testing.T) {
+	cfg := config.Default()
+	enc := loadScreenshot(t, "../../testdata/encrypted.png")
+	score, pathMean, seamMean := ScoreImage(enc.Pixels, enc.W, enc.H, cfg)
+	if !IsObfuscated(score, pathMean, seamMean, cfg) {
+		t.Fatalf("encrypted image not accepted: score=%.2f path=%.2f seam=%.2f", score, pathMean, seamMean)
+	}
+	orig := loadScreenshot(t, "../../testdata/original.png")
+	score, pathMean, seamMean = ScoreImage(orig.Pixels, orig.W, orig.H, cfg)
+	if IsObfuscated(score, pathMean, seamMean, cfg) {
+		t.Fatalf("original image accepted: score=%.2f path=%.2f seam=%.2f", score, pathMean, seamMean)
+	}
+}
+
+func TestFindRelaxedCandidateWithoutStrictMatch(t *testing.T) {
+	enc := loadScreenshot(t, "../../testdata/encrypted.png")
+	const dw, dh = 480, 320
+	// Blurring the curve fingerprint by rendering the image on a different
+	// pixel grid makes the strict threshold miss it, while the relaxed pass
+	// still proposes the correct rectangle.
+	pix := decrypt.Resize(enc.Pixels, enc.W, enc.H, dw, dh)
+	shot := whiteCanvas(900, 600)
+	for y := 0; y < dh; y++ {
+		copy(shot.Pixels[((180+y)*shot.W+240)*4:((180+y)*shot.W+240+dw)*4],
+			pix[y*dw*4:(y+1)*dw*4])
+	}
+	cfg := config.Default()
+	if dets := Find(shot, cfg); len(dets) != 0 {
+		t.Fatalf("expected strict detection to miss the resampled image, got %+v", dets)
+	}
+	dets := FindRelaxed(shot, cfg)
+	target := Rect{X: 240, Y: 180, W: dw, H: dh}
+	if len(dets) == 0 || dets[0].Rect != target {
+		t.Fatalf("FindRelaxed = %+v, want first %+v", dets, target)
+	}
+}
+
 func TestRankGapProfile(t *testing.T) {
 	orig := loadScreenshot(t, "../../testdata/original.png")
 	enc := loadScreenshot(t, "../../testdata/encrypted.png")

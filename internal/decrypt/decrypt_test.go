@@ -127,6 +127,19 @@ func TestApproxSixtyPercent(t *testing.T) {
 	}
 }
 
+func TestResize(t *testing.T) {
+	w, h, src := loadPNG(t, "../../testdata/original.png")
+	for _, sz := range [][2]int{{120, 80}, {360, 240}} {
+		out := Resize(src, w, h, sz[0], sz[1])
+		if len(out) != sz[0]*sz[1]*4 {
+			t.Fatalf("Resize(%d,%d) len = %d", sz[0], sz[1], len(out))
+		}
+		if out[3] != 255 {
+			t.Fatalf("Resize alpha = %d, want 255", out[3])
+		}
+	}
+}
+
 func TestUnscrambleRounds(t *testing.T) {
 	w, h := 37, 23
 	n := w * h

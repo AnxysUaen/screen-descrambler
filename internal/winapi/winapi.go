@@ -15,6 +15,9 @@ var (
 	Gdi32    = syscall.NewLazyDLL("gdi32.dll")
 	Shell32  = syscall.NewLazyDLL("shell32.dll")
 	Kernel32 = syscall.NewLazyDLL("kernel32.dll")
+	Advapi32 = syscall.NewLazyDLL("advapi32.dll")
+	Ntdll    = syscall.NewLazyDLL("ntdll.dll")
+	Dwmapi   = syscall.NewLazyDLL("dwmapi.dll")
 )
 
 // user32
@@ -54,6 +57,14 @@ var (
 	ProcMessageBoxW                   = User32.NewProc("MessageBoxW")
 	ProcGetWindowLongPtrW             = User32.NewProc("GetWindowLongPtrW")
 	ProcSetWindowLongPtrW             = User32.NewProc("SetWindowLongPtrW")
+	ProcWindowFromPoint               = User32.NewProc("WindowFromPoint")
+	ProcGetAncestor                   = User32.NewProc("GetAncestor")
+	ProcGetWindowThreadProcessId      = User32.NewProc("GetWindowThreadProcessId")
+	ProcGetWindowRect                 = User32.NewProc("GetWindowRect")
+	ProcIsIconic                      = User32.NewProc("IsIconic")
+	ProcEnumWindows                   = User32.NewProc("EnumWindows")
+	ProcGetWindowTextLengthW          = User32.NewProc("GetWindowTextLengthW")
+	ProcGetWindowTextW                = User32.NewProc("GetWindowTextW")
 )
 
 // gdi32
@@ -70,12 +81,39 @@ var (
 
 // shell32
 var (
-	ProcShellNotifyIconW = Shell32.NewProc("Shell_NotifyIconW")
+	ProcShellNotifyIconW     = Shell32.NewProc("Shell_NotifyIconW")
+	ProcSHGetPathFromIDListW = Shell32.NewProc("SHGetPathFromIDListW")
 )
 
 // kernel32
 var (
-	ProcGetModuleHandleW = Kernel32.NewProc("GetModuleHandleW")
+	ProcGetModuleHandleW           = Kernel32.NewProc("GetModuleHandleW")
+	ProcOpenProcess                = Kernel32.NewProc("OpenProcess")
+	ProcCloseHandle                = Kernel32.NewProc("CloseHandle")
+	ProcQueryFullProcessImageNameW = Kernel32.NewProc("QueryFullProcessImageNameW")
+	ProcReadProcessMemory          = Kernel32.NewProc("ReadProcessMemory")
+	ProcDuplicateHandle            = Kernel32.NewProc("DuplicateHandle")
+	ProcGetCurrentProcess          = Kernel32.NewProc("GetCurrentProcess")
+	ProcGetFinalPathNameByHandleW  = Kernel32.NewProc("GetFinalPathNameByHandleW")
+)
+
+// advapi32
+var (
+	ProcRegOpenKeyExW = Advapi32.NewProc("RegOpenKeyExW")
+	ProcRegEnumValueW = Advapi32.NewProc("RegEnumValueW")
+	ProcRegEnumKeyExW = Advapi32.NewProc("RegEnumKeyExW")
+	ProcRegCloseKey   = Advapi32.NewProc("RegCloseKey")
+)
+
+// ntdll
+var (
+	ProcNtQueryInformationProcess = Ntdll.NewProc("NtQueryInformationProcess")
+	ProcNtQuerySystemInformation  = Ntdll.NewProc("NtQuerySystemInformation")
+)
+
+// dwmapi
+var (
+	ProcDwmGetWindowAttribute = Dwmapi.NewProc("DwmGetWindowAttribute")
 )
 
 // Constants -----------------------------------------------------------------
@@ -184,6 +222,37 @@ const (
 	PER_MONITOR_AWARE_V2 = ^uintptr(3) // (DPI_AWARENESS_CONTEXT)-4
 	MB_OK                = 0
 	MB_ICONERROR         = 0x10
+)
+
+const (
+	GA_PARENT = 1
+	GA_ROOT   = 2
+
+	GWL_EXSTYLE = -20
+
+	DWMWA_CLOAKED = 14
+)
+
+const (
+	PROCESS_QUERY_INFORMATION         = 0x0400
+	PROCESS_VM_READ                   = 0x0010
+	PROCESS_DUP_HANDLE                = 0x0040
+	PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+	DUPLICATE_SAME_ACCESS             = 0x00000002
+)
+
+const (
+	KEY_READ = 0x20019
+	// HKEY_CURRENT_USER is sign-extended on 64-bit Windows.
+	HKEYCurrentUser = ^uintptr(0x7FFFFFFE)
+
+	ERROR_MORE_DATA     = 234
+	ERROR_NO_MORE_ITEMS = 259
+
+	STATUS_INFO_LENGTH_MISMATCH = 0xC0000004
+	// SystemExtendedHandleInformation is the NtQuerySystemInformation class
+	// that returns SYSTEM_HANDLE_INFORMATION_EX.
+	SystemExtendedHandleInformation = 64
 )
 
 // Structures ----------------------------------------------------------------

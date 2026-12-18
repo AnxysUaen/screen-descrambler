@@ -43,6 +43,10 @@ const (
 	// safe to accept without trying the remaining background fallbacks.
 	highConfidenceSeam  = 45.0
 	highConfidenceScore = 2.0
+	// minRelaxedSeamContrast is the absolute seam-contrast floor for
+	// FindRelaxed. It is lower than minSeamContrast because a suspect only
+	// guides the source-file lookup and is verified from the file itself.
+	minRelaxedSeamContrast = 3.0
 	// minPathMean is the denominator floor used in the score.
 	minPathMean = 1.0
 	// minEdgeSamples guards against tiny grids.
@@ -87,13 +91,33 @@ const (
 // Later-stage results are merged with tentative earlier results, and
 // high-confidence detections are always ranked first.
 func Find(shot *capture.Screenshot, cfg config.Config) []Detection {
+	return find(shot, cfg, cfg.DetectThreshold, minSeamContrast)
+}
+
+// FindRelaxed is Find with a lowered acceptance threshold. It is meant for
+// suspected images whose rectangle may be distorted by viewer scaling, lossy
+// rendering or UI chrome. Callers must confirm a relaxed candidate from an
+// independent source (for example the image file shown by the window) before
+// overlaying anything.
+func FindRelaxed(shot *capture.Screenshot, cfg config.Config) []Detection {
+	threshold := cfg.RelaxedDetectThreshold
+	if !(threshold > 1.0) {
+		threshold = config.DefaultRelaxedDetectThreshold
+	}
+	if threshold > cfg.DetectThreshold {
+		threshold = cfg.DetectThreshold
+	}
+	return find(shot, cfg, threshold, minRelaxedSeamContrast)
+}
+
+func find(shot *capture.Screenshot, cfg config.Config, scoreThreshold, minSeam float64) []Detection {
 	if shot == nil || shot.W <= 0 || shot.H <= 0 || len(shot.Pixels) < shot.W*shot.H*4 {
 		return nil
 	}
 
 	stats := sampleBackgrounds(shot)
 	primary := primaryBackgrounds(stats, cfg)
-	all := tryBackgrounds(shot, cfg, primary)
+	all := tryBackgrounds(shot, cfg, primary, scoreThreshold, minSeam)
 	sortDetections(all)
 	if hasHighConfidence(all) {
 		return all
@@ -101,7 +125,7 @@ func Find(shot *capture.Screenshot, cfg config.Config) []Detection {
 
 	extras := extraBackgrounds(stats, primary, cfg)
 	if len(extras) > 0 {
-		all = mergeDetections(all, tryBackgrounds(shot, cfg, extras))
+		all = mergeDetections(all, tryBackgrounds(shot, cfg, extras, scoreThreshold, minSeam))
 		sortDetections(all)
 		if hasHighConfidence(all) {
 			return all
@@ -109,10 +133,28 @@ func Find(shot *capture.Screenshot, cfg config.Config) []Detection {
 	}
 
 	if cands := findEdgeCandidates(shot, cfg); len(cands) > 0 {
-		all = mergeDetections(all, evaluateCandidates(shot, cfg, cands))
+		all = mergeDetections(all, evaluateCandidates(shot, cfg, cands, scoreThreshold, minSeam))
 	}
 	sortDetections(all)
 	return all
+}
+
+// ScoreImage evaluates a standalone top-down BGRA image with the same Hilbert
+// fingerprint used for screen candidates. It is used to verify an image file
+// read from disk at its native resolution.
+func ScoreImage(pixels []byte, w, h int, cfg config.Config) (score, pathMean, seamMean float64) {
+	if w < 2 || h < 2 || len(pixels) < w*h*4 {
+		return 0, 0, 0
+	}
+	ms := maskCache.get(w, h, cfg.SeamRankGap)
+	shot := &capture.Screenshot{Pixels: pixels, W: w, H: h}
+	return evaluate(shot, Rect{W: w, H: h}, ms)
+}
+
+// IsObfuscated reports whether the fingerprint metrics pass the strict
+// detection thresholds.
+func IsObfuscated(score, pathMean, seamMean float64, cfg config.Config) bool {
+	return seamMean >= minSeamContrast && score >= cfg.DetectThreshold
 }
 
 // primaryBackgrounds returns the dominant colour plus the neutral fallbacks.
@@ -186,7 +228,7 @@ func extraBackgrounds(stats backgroundSamples, primary []bgColor, cfg config.Con
 
 // tryBackgrounds extracts connected components for each background pass, then
 // evaluates the resulting rectangles.
-func tryBackgrounds(shot *capture.Screenshot, cfg config.Config, bgs []bgColor) []Detection {
+func tryBackgrounds(shot *capture.Screenshot, cfg config.Config, bgs []bgColor, scoreThreshold, minSeam float64) []Detection {
 	if len(bgs) == 0 {
 		return nil
 	}
@@ -212,12 +254,12 @@ func tryBackgrounds(shot *capture.Screenshot, cfg config.Config, bgs []bgColor) 
 	for _, list := range candLists {
 		all = append(all, list...)
 	}
-	return evaluateCandidates(shot, cfg, all)
+	return evaluateCandidates(shot, cfg, all, scoreThreshold, minSeam)
 }
 
 // evaluateCandidates scores candidate rectangles with the Hilbert fingerprint
 // and returns the accepted ones, high-confidence first and then best score.
-func evaluateCandidates(shot *capture.Screenshot, cfg config.Config, cands []candidate) []Detection {
+func evaluateCandidates(shot *capture.Screenshot, cfg config.Config, cands []candidate, scoreThreshold, minSeam float64) []Detection {
 	var results []Detection
 	seen := make(map[Rect]bool)
 	for _, c := range cands {
@@ -227,7 +269,7 @@ func evaluateCandidates(shot *capture.Screenshot, cfg config.Config, cands []can
 		seen[c.rect] = true
 		ms := maskCache.get(c.rect.W, c.rect.H, cfg.SeamRankGap)
 		score, pathMean, seamMean := evaluate(shot, c.rect, ms)
-		if seamMean >= minSeamContrast && score >= cfg.DetectThreshold {
+		if seamMean >= minSeam && score >= scoreThreshold {
 			results = append(results, Detection{
 				Rect:     c.rect,
 				Score:    score,

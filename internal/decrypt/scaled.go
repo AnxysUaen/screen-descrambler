@@ -167,6 +167,18 @@ func clampByte(v float64) byte {
 	return byte(v + 0.5)
 }
 
+// Resize scales a BGRA image to dw x dh. Shrinking uses area averaging and
+// enlarging uses bilinear interpolation. Alpha is forced to 255.
+func Resize(src []byte, sw, sh, dw, dh int) []byte {
+	if sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0 || len(src) < sw*sh*4 {
+		return nil
+	}
+	if dw <= sw && dh <= sh {
+		return resizeArea(src, sw, sh, dw, dh)
+	}
+	return resizeBilinear(src, sw, sh, dw, dh)
+}
+
 // resizeBilinear scales src (BGRA) to dw x dh using bilinear interpolation.
 // It is intended for upsampling (dw >= sw, dh >= sh) but also works otherwise.
 func resizeBilinear(src []byte, sw, sh, dw, dh int) []byte {

@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -27,12 +28,13 @@ import (
 	"screen-descrambler/internal/decrypt"
 	"screen-descrambler/internal/detect"
 	"screen-descrambler/internal/overlay"
+	"screen-descrambler/internal/source"
 	"screen-descrambler/internal/winapi"
 )
 
 const (
 	appTitle   = "屏幕解混淆"
-	appVersion = "1.1.0"
+	appVersion = "1.2.0"
 
 	timerID = 1
 )
@@ -44,6 +46,77 @@ type overlayUpdate struct {
 	w, h    int
 	pixels  []byte
 	score   float64
+}
+
+// sourceOverlay is the result of verifying and decrypting an image file
+// recovered for a candidate rectangle.
+type sourceOverlay struct {
+	ok          bool
+	rect        detect.Rect // fitted rectangle in screenshot coordinates
+	pixels      []byte
+	path        string
+	via         string
+	score       float64 // candidate score from the screen
+	sourceScore float64
+	sourcePath  float64
+	sourceSeam  float64
+	srcW        int
+	srcH        int
+}
+
+type sourceProbeKey struct {
+	rect detect.Rect
+	sig  uint64
+}
+
+type sourceProbeEntry struct {
+	res sourceOverlay
+	at  time.Time
+}
+
+// sourceProbeCache remembers recent source-file probes so an animated screen
+// elsewhere does not trigger repeated window/registry/image work for the same
+// unchanged candidate crop.
+type sourceProbeCache struct {
+	entries map[sourceProbeKey]sourceProbeEntry
+	order   []sourceProbeKey
+}
+
+const (
+	sourceProbeTTL        = 3 * time.Second
+	sourceProbeSuccessTTL = 30 * time.Second
+	maxSourceProbeEntries = 8
+)
+
+func newSourceProbeCache() *sourceProbeCache {
+	return &sourceProbeCache{entries: make(map[sourceProbeKey]sourceProbeEntry)}
+}
+
+func (c *sourceProbeCache) get(k sourceProbeKey) (sourceOverlay, bool) {
+	e, ok := c.entries[k]
+	if !ok {
+		return sourceOverlay{}, false
+	}
+	ttl := sourceProbeTTL
+	if e.res.ok {
+		ttl = sourceProbeSuccessTTL
+	}
+	if time.Since(e.at) > ttl {
+		return sourceOverlay{}, false
+	}
+	return e.res, true
+}
+
+func (c *sourceProbeCache) put(k sourceProbeKey, res sourceOverlay) {
+	if _, ok := c.entries[k]; !ok {
+		c.order = append(c.order, k)
+	}
+	c.entries[k] = sourceProbeEntry{res: res, at: time.Now()}
+	for len(c.order) > maxSourceProbeEntries {
+		old := c.order[0]
+		c.order = c.order[1:]
+		delete(c.entries, old)
+	}
 }
 
 // App is the process-wide application state. All UI-thread-only fields are
@@ -222,6 +295,7 @@ func (a *App) monitorLoop(ctx context.Context, gen uint64) {
 	var lastSig uint64
 	var lastFrameHash uint64
 	haveFrameHash := false
+	probeCache := newSourceProbeCache()
 
 	for {
 		select {
@@ -250,15 +324,19 @@ func (a *App) monitorLoop(ctx context.Context, gen uint64) {
 		lastFrameHash = frameHash
 		haveFrameHash = true
 
-		a.scanShot(shot, gen, &shown, &lastRect, &lastSig)
+		a.scanShot(shot, gen, &shown, &lastRect, &lastSig, probeCache)
 		timer.Reset(interval)
 	}
 }
 
 // scanShot looks for an obfuscated image in one frame and updates the overlay
 // state. It runs on the monitoring goroutine.
-func (a *App) scanShot(shot *capture.Screenshot, gen uint64, shown *bool, lastRect *detect.Rect, lastSig *uint64) {
+func (a *App) scanShot(shot *capture.Screenshot, gen uint64, shown *bool, lastRect *detect.Rect, lastSig *uint64, cache *sourceProbeCache) {
 	dets := detect.Find(shot, a.cfg)
+	strict := len(dets) > 0
+	if !strict && a.cfg.SourceFileLookup {
+		dets = detect.FindRelaxed(shot, a.cfg)
+	}
 	if len(dets) == 0 {
 		if *shown {
 			a.sendUpdate(overlayUpdate{gen: gen, visible: false})
@@ -275,6 +353,46 @@ func (a *App) scanShot(shot *capture.Screenshot, gen uint64, shown *bool, lastRe
 	// screen change and trigger a new detection pass.
 	srcSig := hashBytes(src)
 	if *shown && d.Rect == *lastRect && srcSig == *lastSig {
+		return
+	}
+
+	if a.cfg.SourceFileLookup {
+		key := sourceProbeKey{rect: d.Rect, sig: srcSig}
+		res, hit := cache.get(key)
+		if !hit {
+			res = a.probeSource(shot, dets)
+			cache.put(key, res)
+		}
+		if res.ok {
+			a.sendUpdate(overlayUpdate{
+				gen:     gen,
+				visible: true,
+				x:       shot.OriginX + res.rect.X,
+				y:       shot.OriginY + res.rect.Y,
+				w:       res.rect.W,
+				h:       res.rect.H,
+				pixels:  res.pixels,
+				score:   res.score,
+			})
+			*shown = true
+			*lastRect = d.Rect
+			*lastSig = srcSig
+			log.Printf("detected rect=(%d,%d %dx%d) score=%.2f path=%.2f seam=%.2f source=%s via=%s native=%dx%d overlay=(%d,%d %dx%d) sourceScore=%.2f sourcePath=%.2f sourceSeam=%.2f",
+				d.Rect.X, d.Rect.Y, d.Rect.W, d.Rect.H, d.Score, d.PathMean, d.SeamMean,
+				res.path, res.via, res.srcW, res.srcH,
+				res.rect.X, res.rect.Y, res.rect.W, res.rect.H,
+				res.sourceScore, res.sourcePath, res.sourceSeam)
+			return
+		}
+	}
+
+	if !strict {
+		if *shown {
+			a.sendUpdate(overlayUpdate{gen: gen, visible: false})
+			*shown = false
+		}
+		log.Printf("suspected rect=(%d,%d %dx%d) score=%.2f path=%.2f seam=%.2f rejected: no verifiable source file",
+			d.Rect.X, d.Rect.Y, d.Rect.W, d.Rect.H, d.Score, d.PathMean, d.SeamMean)
 		return
 	}
 
@@ -296,6 +414,146 @@ func (a *App) scanShot(shot *capture.Screenshot, gen uint64, shown *bool, lastRe
 	*lastSig = srcSig
 	log.Printf("detected rect=(%d,%d %dx%d) score=%.2f path=%.2f seam=%.2f scale=%.2f tv=%.2f",
 		d.Rect.X, d.Rect.Y, d.Rect.W, d.Rect.H, d.Score, d.PathMean, d.SeamMean, chosenScale, tv)
+}
+
+// probeSource tries to recover and verify the image file shown by the window
+// under the best candidates.
+func (a *App) probeSource(shot *capture.Screenshot, dets []detect.Detection) sourceOverlay {
+	limit := len(dets)
+	if limit > 3 {
+		limit = 3
+	}
+	for i := 0; i < limit; i++ {
+		d := dets[i]
+		cx := shot.OriginX + d.Rect.X + d.Rect.W/2
+		cy := shot.OriginY + d.Rect.Y + d.Rect.H/2
+		win, ok := source.FindWindowAt(cx, cy)
+		if !ok {
+			continue
+		}
+		crop := shot.Crop(d.Rect.X, d.Rect.Y, d.Rect.W, d.Rect.H)
+		if res, ok := a.trySourceCandidates(source.Candidates(win), d, crop); ok {
+			return res
+		}
+		if res, ok := a.trySourceCandidates(source.AppImageCandidates(win, d.Rect.W, d.Rect.H), d, crop); ok {
+			return res
+		}
+		if opens := source.OpenFileCandidates(win); len(opens) > 0 {
+			if res, ok := a.trySourceCandidates(opens, d, crop); ok {
+				return res
+			}
+		}
+	}
+	return sourceOverlay{}
+}
+
+// blockDiffLimit is the largest block-average difference accepted when a
+// candidate file was guessed from a cache or recent list rather than named
+// explicitly. Matching images measure well below 20; unrelated images are
+// typically far above.
+const blockDiffLimit = 35.0
+
+func ambiguousVia(via string) bool {
+	return via == "app-cache" || via == "recent-unmatched"
+}
+
+func (a *App) trySourceCandidates(cands []source.Candidate, d detect.Detection, crop []byte) (sourceOverlay, bool) {
+	for _, c := range cands {
+		iw, ih, err := source.ImageSize(c.Path)
+		if err != nil {
+			log.Printf("source: %s (%s): %v", c.Path, c.Via, err)
+			continue
+		}
+		if !aspectCompatible(iw, ih, d.Rect.W, d.Rect.H) {
+			continue
+		}
+		img, err := source.LoadImage(c.Path)
+		if err != nil {
+			log.Printf("source: %s (%s): %v", c.Path, c.Via, err)
+			continue
+		}
+		if img.W != iw || img.H != ih {
+			if !aspectCompatible(img.W, img.H, d.Rect.W, d.Rect.H) {
+				continue
+			}
+		}
+		if ambiguousVia(c.Via) {
+			diff := source.BlockDiff(img.Pixels, img.W, img.H, crop, d.Rect.W, d.Rect.H)
+			if diff > blockDiffLimit {
+				log.Printf("source: %s (%s) does not match the screen crop (diff=%.1f)", c.Path, c.Via, diff)
+				continue
+			}
+		}
+		score, pathMean, seamMean := detect.ScoreImage(img.Pixels, img.W, img.H, a.cfg)
+		if !detect.IsObfuscated(score, pathMean, seamMean, a.cfg) {
+			log.Printf("source: %s (%s) is not an obfuscated image (score=%.2f path=%.2f seam=%.2f)",
+				c.Path, c.Via, score, pathMean, seamMean)
+			continue
+		}
+		dec := decrypt.Unscramble(img.Pixels, img.W, img.H, a.cfg.DecryptRounds)
+		outRect := fitRect(d.Rect, img.W, img.H)
+		pixels := decrypt.Resize(dec, img.W, img.H, outRect.W, outRect.H)
+		if len(pixels) < outRect.W*outRect.H*4 {
+			continue
+		}
+		return sourceOverlay{
+			ok:          true,
+			rect:        outRect,
+			pixels:      pixels,
+			path:        c.Path,
+			via:         c.Via,
+			score:       d.Score,
+			sourceScore: score,
+			sourcePath:  pathMean,
+			sourceSeam:  seamMean,
+			srcW:        img.W,
+			srcH:        img.H,
+		}, true
+	}
+	return sourceOverlay{}, false
+}
+
+func aspectCompatible(iw, ih, rw, rh int) bool {
+	if iw <= 0 || ih <= 0 || rw <= 0 || rh <= 0 {
+		return false
+	}
+	imgAR := float64(iw) / float64(ih)
+	rectAR := float64(rw) / float64(rh)
+	skew := imgAR - rectAR
+	if skew < 0 {
+		skew = -skew
+	}
+	return skew <= rectAR*0.08
+}
+
+// fitRect centres an image of size iw x ih inside r while preserving its
+// aspect ratio, so small detection border errors do not stretch the overlay.
+func fitRect(r detect.Rect, iw, ih int) detect.Rect {
+	if iw <= 0 || ih <= 0 || r.W <= 0 || r.H <= 0 {
+		return r
+	}
+	imgAR := float64(iw) / float64(ih)
+	rectAR := float64(r.W) / float64(r.H)
+	if imgAR > rectAR {
+		fw := r.W
+		fh := int(math.Round(float64(fw) / imgAR))
+		if fh < 1 {
+			fh = 1
+		}
+		if fh > r.H {
+			fh = r.H
+		}
+		return detect.Rect{X: r.X, Y: r.Y + (r.H-fh)/2, W: fw, H: fh}
+	}
+	fh := r.H
+	fw := int(math.Round(float64(fh) * imgAR))
+	if fw < 1 {
+		fw = 1
+	}
+	if fw > r.W {
+		fw = r.W
+	}
+	return detect.Rect{X: r.X + (r.W-fw)/2, Y: r.Y, W: fw, H: fh}
 }
 
 // sendUpdate hands an overlay update to the UI thread. If the message loop is

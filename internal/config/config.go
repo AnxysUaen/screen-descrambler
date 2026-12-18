@@ -22,15 +22,17 @@ import (
 // Default values for every option. They are also what gets written to disk on
 // first start.
 const (
-	DefaultMonitorIntervalMs     = 1000
-	DefaultDecryptRounds         = 1
-	DefaultAutoStart             = true
-	DefaultDetectThreshold       = 1.7
-	DefaultSeamRankGap           = 16
-	DefaultMinImageWidth         = 64
-	DefaultMinImageHeight        = 64
-	DefaultBackgroundTolerance   = 24
-	DefaultMinBackgroundCoverage = 0.0
+	DefaultMonitorIntervalMs      = 1000
+	DefaultDecryptRounds          = 1
+	DefaultAutoStart              = true
+	DefaultDetectThreshold        = 1.7
+	DefaultRelaxedDetectThreshold = 1.15
+	DefaultSourceFileLookup       = true
+	DefaultSeamRankGap            = 16
+	DefaultMinImageWidth          = 64
+	DefaultMinImageHeight         = 64
+	DefaultBackgroundTolerance    = 24
+	DefaultMinBackgroundCoverage  = 0.0
 )
 
 // DefaultScaleCandidates is the default list of candidate ratios between the
@@ -54,6 +56,14 @@ type Config struct {
 	// "far" Hilbert-neighbour edges to mean difference on curve-neighbour
 	// edges before a rectangle is treated as an obfuscated image.
 	DetectThreshold float64 `json:"detect_threshold"`
+	// RelaxedDetectThreshold is the looser ratio used to flag a suspected
+	// image. Suspected rectangles are only confirmed when the source file
+	// displayed by the window underneath can be read and verified.
+	RelaxedDetectThreshold float64 `json:"relaxed_detect_threshold"`
+	// SourceFileLookup enables recovering the displayed image file from the
+	// window under a candidate rectangle. When available it is verified and
+	// decrypted at its native resolution instead of from the screen pixels.
+	SourceFileLookup bool `json:"source_file_lookup"`
 	// SeamRankGap is the minimum Hilbert-rank difference for an edge to count
 	// as a seam. Raising it makes detection more robust against JPEG ringing.
 	SeamRankGap int `json:"seam_rank_gap"`
@@ -76,16 +86,18 @@ type Config struct {
 // Default returns the configuration written on first launch.
 func Default() Config {
 	return Config{
-		MonitorIntervalMs:     DefaultMonitorIntervalMs,
-		DecryptRounds:         DefaultDecryptRounds,
-		AutoStart:             DefaultAutoStart,
-		DetectThreshold:       DefaultDetectThreshold,
-		SeamRankGap:           DefaultSeamRankGap,
-		MinImageWidth:         DefaultMinImageWidth,
-		MinImageHeight:        DefaultMinImageHeight,
-		BackgroundTolerance:   DefaultBackgroundTolerance,
-		MinBackgroundCoverage: DefaultMinBackgroundCoverage,
-		ScaleCandidates:       append([]float64(nil), DefaultScaleCandidates...),
+		MonitorIntervalMs:      DefaultMonitorIntervalMs,
+		DecryptRounds:          DefaultDecryptRounds,
+		AutoStart:              DefaultAutoStart,
+		DetectThreshold:        DefaultDetectThreshold,
+		RelaxedDetectThreshold: DefaultRelaxedDetectThreshold,
+		SourceFileLookup:       DefaultSourceFileLookup,
+		SeamRankGap:            DefaultSeamRankGap,
+		MinImageWidth:          DefaultMinImageWidth,
+		MinImageHeight:         DefaultMinImageHeight,
+		BackgroundTolerance:    DefaultBackgroundTolerance,
+		MinBackgroundCoverage:  DefaultMinBackgroundCoverage,
+		ScaleCandidates:        append([]float64(nil), DefaultScaleCandidates...),
 	}
 }
 
@@ -179,6 +191,12 @@ func (c *Config) Normalize() {
 	}
 	if !(c.DetectThreshold > 1.0) || c.DetectThreshold > 50 {
 		c.DetectThreshold = DefaultDetectThreshold
+	}
+	if !(c.RelaxedDetectThreshold > 1.0) || c.RelaxedDetectThreshold > 50 {
+		c.RelaxedDetectThreshold = DefaultRelaxedDetectThreshold
+	}
+	if c.RelaxedDetectThreshold > c.DetectThreshold {
+		c.RelaxedDetectThreshold = c.DetectThreshold
 	}
 	if c.SeamRankGap < 2 {
 		c.SeamRankGap = DefaultSeamRankGap

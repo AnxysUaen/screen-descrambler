@@ -33,7 +33,17 @@ if ($Half) {
 }
 
 $form = New-Object System.Windows.Forms.Form
-$form.Text = 'ScreenDescrambler TestCard'
+if ($Half) {
+    # Keep the plain title so this mode exercises the screen-pixel fallback
+    # (the 120x80 fixture simulates a reduced on-screen rendering, not a
+    # native source file).
+    $form.Text = 'ScreenDescrambler TestCard'
+} else {
+    # Put the full image path in the title like many image viewers do; the app
+    # can then recover and verify the source file instead of decrypting screen
+    # pixels.
+    $form.Text = "$imgPath - ScreenDescrambler TestCard"
+}
 $form.StartPosition = 'Manual'
 $form.Location = New-Object System.Drawing.Point($X, $Y)
 $form.ClientSize = New-Object System.Drawing.Size(400, 300)
