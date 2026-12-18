@@ -1,0 +1,7 @@
+# build outputs / local caches
+/.gocache/
+/.gotmp/
+/.gopath/
+/testhome/
+/dist/
+*.log
