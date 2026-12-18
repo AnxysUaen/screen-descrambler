@@ -32,7 +32,7 @@ import (
 
 const (
 	appTitle   = "屏幕解混淆"
-	appVersion = "1.0.0"
+	appVersion = "1.1.0"
 
 	timerID = 1
 )

@@ -1,6 +1,7 @@
 package detect
 
 import (
+	"fmt"
 	"image"
 	_ "image/png"
 	"math"
@@ -165,6 +166,162 @@ func TestFindBlackBackgroundHalfSize(t *testing.T) {
 	_, scale, _ := decrypt.Approx(src, target.W, target.H, 1, cfg.ScaleCandidates)
 	if scale != 2.0 {
 		t.Fatalf("half-size black-background image chose scale %.2f, want 2.0", scale)
+	}
+}
+
+type rgb struct{ r, g, b byte }
+
+func backgroundShot(t *testing.T, bg func(x, y int) rgb) *capture.Screenshot {
+	t.Helper()
+	shot := whiteCanvas(900, 600)
+	for y := 140; y < 560; y++ {
+		for x := 200; x < 700; x++ {
+			c := bg(x, y)
+			i := (y*shot.W + x) * 4
+			shot.Pixels[i] = c.b
+			shot.Pixels[i+1] = c.g
+			shot.Pixels[i+2] = c.r
+		}
+	}
+	enc := loadScreenshot(t, "../../testdata/encrypted.png")
+	paste(shot, enc, 330, 220)
+	return shot
+}
+
+func expectDetected(t *testing.T, shot *capture.Screenshot, target Rect) {
+	t.Helper()
+	dets := Find(shot, config.Default())
+	if len(dets) > 0 && dets[0].Rect == target {
+		return
+	}
+	t.Fatalf("expected %+v first, got %+v", target, dets)
+}
+
+func expectEdgeCandidate(t *testing.T, shot *capture.Screenshot, target Rect) {
+	t.Helper()
+	cands := findEdgeCandidates(shot, config.Default())
+	for _, c := range cands {
+		if c.rect == target {
+			return
+		}
+	}
+	t.Fatalf("edge fallback did not produce %+v (%d candidates)", target, len(cands))
+}
+
+func TestFindArbitrarySolidBackgrounds(t *testing.T) {
+	cases := []struct {
+		name string
+		c    rgb
+	}{
+		{"red", rgb{210, 40, 40}},
+		{"green", rgb{40, 180, 70}},
+		{"blue", rgb{40, 80, 220}},
+		{"yellow", rgb{240, 215, 40}},
+		{"magenta", rgb{200, 60, 190}},
+		{"cyan", rgb{40, 190, 200}},
+		{"orange", rgb{240, 130, 40}},
+		{"gray", rgb{128, 128, 128}},
+		{"purple", rgb{90, 40, 150}},
+		{"brown", rgb{110, 70, 40}},
+		{"pink", rgb{250, 150, 190}},
+		{"teal", rgb{20, 110, 110}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			shot := backgroundShot(t, func(x, y int) rgb { return tc.c })
+			expectDetected(t, shot, Rect{X: 330, Y: 220, W: 240, H: 160})
+		})
+	}
+}
+
+func TestFindGradientBackground(t *testing.T) {
+	shot := backgroundShot(t, func(x, y int) rgb {
+		u := float64(x-200) / 499.0
+		v := float64(y-140) / 419.0
+		return rgb{
+			r: byte(math.Round(30 + 190*u + 20*v)),
+			g: byte(math.Round(50 + 100*u + 120*v)),
+			b: byte(math.Round(220 - 170*u + 20*v)),
+		}
+	})
+	target := Rect{X: 330, Y: 220, W: 240, H: 160}
+	expectEdgeCandidate(t, shot, target)
+	expectDetected(t, shot, target)
+}
+
+func TestFindPatternedBackground(t *testing.T) {
+	shot := backgroundShot(t, func(x, y int) rgb {
+		tx := (x - 200) / 7
+		ty := (y - 140) / 7
+		h := uint32(tx*7919+ty*104729) + 12345
+		h ^= h >> 13
+		h *= 0x9e3779b1
+		h ^= h >> 16
+		return rgb{r: byte(h), g: byte(h >> 8), b: byte(h >> 16)}
+	})
+	target := Rect{X: 330, Y: 220, W: 240, H: 160}
+	expectEdgeCandidate(t, shot, target)
+	expectDetected(t, shot, target)
+}
+
+func tightBackgroundShot(t *testing.T, margin int, c rgb) *capture.Screenshot {
+	t.Helper()
+	shot := whiteCanvas(900, 600)
+	for y := 220 - margin; y < 380+margin; y++ {
+		for x := 330 - margin; x < 570+margin; x++ {
+			i := (y*shot.W + x) * 4
+			shot.Pixels[i] = c.b
+			shot.Pixels[i+1] = c.g
+			shot.Pixels[i+2] = c.r
+		}
+	}
+	enc := loadScreenshot(t, "../../testdata/encrypted.png")
+	paste(shot, enc, 330, 220)
+	return shot
+}
+
+func TestFindTightSolidBackgrounds(t *testing.T) {
+	target := Rect{X: 330, Y: 220, W: 240, H: 160}
+	for _, margin := range []int{1, 2, 5, 10, 30} {
+		t.Run(fmt.Sprintf("margin%d", margin), func(t *testing.T) {
+			shot := tightBackgroundShot(t, margin, rgb{210, 40, 40})
+			expectDetected(t, shot, target)
+		})
+	}
+}
+
+func TestFindDoesNotFlagColoredBoxWithoutImage(t *testing.T) {
+	shot := whiteCanvas(900, 600)
+	for y := 140; y < 560; y++ {
+		for x := 200; x < 700; x++ {
+			i := (y*shot.W + x) * 4
+			shot.Pixels[i] = 40
+			shot.Pixels[i+1] = 40
+			shot.Pixels[i+2] = 210
+		}
+	}
+	if dets := Find(shot, config.Default()); len(dets) != 0 {
+		t.Fatalf("colored box without an image was flagged: %+v", dets)
+	}
+}
+
+func TestFindDoesNotFlagPatternedBoxWithoutImage(t *testing.T) {
+	shot := whiteCanvas(900, 600)
+	for y := 140; y < 560; y++ {
+		for x := 200; x < 700; x++ {
+			tx, ty := (x-200)/7, (y-140)/7
+			h := uint32(tx*7919+ty*104729) + 12345
+			h ^= h >> 13
+			h *= 0x9e3779b1
+			h ^= h >> 16
+			i := (y*shot.W + x) * 4
+			shot.Pixels[i] = byte(h >> 16)
+			shot.Pixels[i+1] = byte(h >> 8)
+			shot.Pixels[i+2] = byte(h)
+		}
+	}
+	if dets := Find(shot, config.Default()); len(dets) != 0 {
+		t.Fatalf("patterned box without an image was flagged: %+v", dets)
 	}
 }
 

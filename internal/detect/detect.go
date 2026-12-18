@@ -36,8 +36,13 @@ const (
 	// minFillRatio skips sparse components such as lines of text.
 	minFillRatio = 0.15
 	// minSeamContrast rejects nearly uniform rectangles where the ratio is
-	// numerically unstable.
-	minSeamContrast = 3.0
+	// numerically unstable, and loose containers that merely surround the real
+	// image.
+	minSeamContrast = 8.0
+	// highConfidenceSeam and highConfidenceScore identify a detection that is
+	// safe to accept without trying the remaining background fallbacks.
+	highConfidenceSeam  = 45.0
+	highConfidenceScore = 2.0
 	// minPathMean is the denominator floor used in the score.
 	minPathMean = 1.0
 	// minEdgeSamples guards against tiny grids.
@@ -54,19 +59,71 @@ var (
 	black = bgColor{r: 0, g: 0, b: 0, coverage: 1}
 )
 
-// minDarkFallbackCoverage avoids adding a dark-background pass for a colour
-// that only appears in a handful of pixels.
-const minDarkFallbackCoverage = 0.001
+const (
+	// minDarkFallbackCoverage avoids adding a dark-background pass for a
+	// colour that only appears in a handful of pixels.
+	minDarkFallbackCoverage = 0.001
+	// minExtraBackgroundCoverage filters out incidental colours when extending
+	// the background search to arbitrary solid colours.
+	minExtraBackgroundCoverage = 0.002
+	// maxExtraBackgrounds limits how many additional solid colours are tried
+	// when the common backgrounds do not produce a high-confidence detection.
+	maxExtraBackgrounds = 5
+	// maxTopBins is how many histogram bins are kept for the extra-colour
+	// search. It must exceed maxExtraBackgrounds because white/black/dark
+	// fallbacks may consume some of the top entries.
+	maxTopBins = 24
+)
 
-// Find returns all accepted candidates, best score first.
+// Find returns all accepted candidates, high-confidence detections first and
+// then best score first.
+//
+// Detection proceeds in stages. First the dominant colour and the common
+// neutral fallbacks (white, black, dark grey) are tried. If that produces no
+// high-confidence detection, the most frequent other solid colours are tried.
+// As a last resort, a background-independent edge/rectangle detector looks for
+// a rectangular object in the screenshot; this covers multicoloured or
+// patterned backdrops where no single colour can serve as the background.
+// Later-stage results are merged with tentative earlier results, and
+// high-confidence detections are always ranked first.
 func Find(shot *capture.Screenshot, cfg config.Config) []Detection {
 	if shot == nil || shot.W <= 0 || shot.H <= 0 || len(shot.Pixels) < shot.W*shot.H*4 {
 		return nil
 	}
 
 	stats := sampleBackgrounds(shot)
-	bgs := []bgColor{stats.dominant}
-	addBG := func(c bgColor) {
+	primary := primaryBackgrounds(stats, cfg)
+	all := tryBackgrounds(shot, cfg, primary)
+	sortDetections(all)
+	if hasHighConfidence(all) {
+		return all
+	}
+
+	extras := extraBackgrounds(stats, primary, cfg)
+	if len(extras) > 0 {
+		all = mergeDetections(all, tryBackgrounds(shot, cfg, extras))
+		sortDetections(all)
+		if hasHighConfidence(all) {
+			return all
+		}
+	}
+
+	if cands := findEdgeCandidates(shot, cfg); len(cands) > 0 {
+		all = mergeDetections(all, evaluateCandidates(shot, cfg, cands))
+	}
+	sortDetections(all)
+	return all
+}
+
+// primaryBackgrounds returns the dominant colour plus the neutral fallbacks.
+func primaryBackgrounds(stats backgroundSamples, cfg config.Config) []bgColor {
+	var bgs []bgColor
+	// The coverage check applies to the dominant background only; the neutral
+	// fallbacks are intentionally independent of it.
+	if !(cfg.MinBackgroundCoverage > 0 && stats.dominant.coverage < cfg.MinBackgroundCoverage) {
+		bgs = append(bgs, stats.dominant)
+	}
+	add := func(c bgColor) {
 		for _, e := range bgs {
 			if colorDistance(e, c) <= cfg.BackgroundTolerance {
 				return
@@ -74,72 +131,162 @@ func Find(shot *capture.Screenshot, cfg config.Config) []Detection {
 		}
 		bgs = append(bgs, c)
 	}
-
-	// The tool page has a white background. Also try it as a background when
-	// another colour dominates the screen (small browser window, desktop
-	// visible around it, ...).
-	addBG(white)
+	// The tool page has a white background. Also try it when another colour
+	// dominates the screen (small browser window, desktop visible around it).
+	add(white)
 	// A blob image opened directly in a browser is often shown on Chrome's
 	// dark image-viewer backdrop (around RGB 14,14,14), or on a black page.
-	// Those backgrounds are neither the global dominant colour nor white, so
-	// they need their own candidate passes.
 	if stats.hasDarkGray {
-		addBG(stats.darkGray)
+		add(stats.darkGray)
 	}
-	addBG(black)
+	add(black)
+	return bgs
+}
 
-	// The coverage check applies to the dominant background only; the neutral
-	// fallbacks are intentionally independent of it.
-	passes := make([]bgColor, 0, len(bgs))
-	for i, bg := range bgs {
-		if i == 0 && cfg.MinBackgroundCoverage > 0 && bg.coverage < cfg.MinBackgroundCoverage {
+// extraBackgrounds returns the most frequent solid colours that are not
+// already covered by the primary candidates. This is what makes arbitrary
+// solid page backgrounds work when they are not the global dominant colour.
+func extraBackgrounds(stats backgroundSamples, primary []bgColor, cfg config.Config) []bgColor {
+	var out []bgColor
+	for _, c := range stats.topColors {
+		if c.coverage < minExtraBackgroundCoverage {
+			// topColors is sorted by coverage.
+			break
+		}
+		covered := false
+		if colorDistance(c, stats.dominant) <= cfg.BackgroundTolerance {
+			covered = true
+		}
+		if !covered {
+			for _, e := range primary {
+				if colorDistance(c, e) <= cfg.BackgroundTolerance {
+					covered = true
+					break
+				}
+			}
+		}
+		if !covered {
+			for _, e := range out {
+				if colorDistance(c, e) <= cfg.BackgroundTolerance {
+					covered = true
+					break
+				}
+			}
+		}
+		if covered {
 			continue
 		}
-		passes = append(passes, bg)
+		out = append(out, c)
+		if len(out) >= maxExtraBackgrounds {
+			break
+		}
 	}
-	if len(passes) == 0 {
+	return out
+}
+
+// tryBackgrounds extracts connected components for each background pass, then
+// evaluates the resulting rectangles.
+func tryBackgrounds(shot *capture.Screenshot, cfg config.Config, bgs []bgColor) []Detection {
+	if len(bgs) == 0 {
 		return nil
 	}
-
-	// The connected-component pass is the expensive part of detection. When
-	// several backgrounds are searched, run them concurrently; the scan is
-	// read-only with respect to the screenshot.
-	candLists := make([][]candidate, len(passes))
-	if len(passes) == 1 {
-		candLists[0] = findCandidates(shot, cfg, passes[0])
+	candLists := make([][]candidate, len(bgs))
+	if len(bgs) == 1 {
+		candLists[0] = findCandidates(shot, cfg, bgs[0])
 	} else {
 		var wg sync.WaitGroup
-		wg.Add(len(passes))
-		for i := range passes {
+		wg.Add(len(bgs))
+		for i := range bgs {
 			go func(i int) {
 				defer wg.Done()
-				candLists[i] = findCandidates(shot, cfg, passes[i])
+				candLists[i] = findCandidates(shot, cfg, bgs[i])
 			}(i)
 		}
 		wg.Wait()
 	}
+	total := 0
+	for _, list := range candLists {
+		total += len(list)
+	}
+	all := make([]candidate, 0, total)
+	for _, list := range candLists {
+		all = append(all, list...)
+	}
+	return evaluateCandidates(shot, cfg, all)
+}
 
+// evaluateCandidates scores candidate rectangles with the Hilbert fingerprint
+// and returns the accepted ones, high-confidence first and then best score.
+func evaluateCandidates(shot *capture.Screenshot, cfg config.Config, cands []candidate) []Detection {
 	var results []Detection
 	seen := make(map[Rect]bool)
-	for _, list := range candLists {
-		for _, c := range list {
-			if seen[c.rect] {
-				continue
-			}
-			seen[c.rect] = true
-			ms := maskCache.get(c.rect.W, c.rect.H, cfg.SeamRankGap)
-			score, pathMean, seamMean := evaluate(shot, c.rect, ms)
-			if seamMean >= minSeamContrast && score >= cfg.DetectThreshold {
-				results = append(results, Detection{
-					Rect:     c.rect,
-					Score:    score,
-					PathMean: pathMean,
-					SeamMean: seamMean,
-				})
-			}
+	for _, c := range cands {
+		if seen[c.rect] {
+			continue
+		}
+		seen[c.rect] = true
+		ms := maskCache.get(c.rect.W, c.rect.H, cfg.SeamRankGap)
+		score, pathMean, seamMean := evaluate(shot, c.rect, ms)
+		if seamMean >= minSeamContrast && score >= cfg.DetectThreshold {
+			results = append(results, Detection{
+				Rect:     c.rect,
+				Score:    score,
+				PathMean: pathMean,
+				SeamMean: seamMean,
+			})
 		}
 	}
+	sortDetections(results)
+	return results
+}
+
+// mergeDetections combines two already-filtered result sets, removing
+// rectangles that appear in both.
+func mergeDetections(a, b []Detection) []Detection {
+	if len(b) == 0 {
+		return a
+	}
+	if len(a) == 0 {
+		return b
+	}
+	seen := make(map[Rect]bool, len(a))
+	out := make([]Detection, 0, len(a)+len(b))
+	for _, d := range a {
+		seen[d.Rect] = true
+		out = append(out, d)
+	}
+	for _, d := range b {
+		if seen[d.Rect] {
+			continue
+		}
+		seen[d.Rect] = true
+		out = append(out, d)
+	}
+	return out
+}
+
+func isHighConfidence(d Detection) bool {
+	return d.SeamMean >= highConfidenceSeam && d.Score >= highConfidenceScore
+}
+
+func hasHighConfidence(dets []Detection) bool {
+	for _, d := range dets {
+		if isHighConfidence(d) {
+			return true
+		}
+	}
+	return false
+}
+
+// sortDetections puts accepted high-confidence detections first, then orders
+// by fingerprint score. Without the confidence tier, a larger container that
+// happens to contain the real image can rank ahead of the image itself.
+func sortDetections(results []Detection) {
 	sort.SliceStable(results, func(i, j int) bool {
+		hi, hj := isHighConfidence(results[i]), isHighConfidence(results[j])
+		if hi != hj {
+			return hi
+		}
 		if results[i].Score != results[j].Score {
 			return results[i].Score > results[j].Score
 		}
@@ -160,19 +307,21 @@ func Find(shot *capture.Screenshot, cfg config.Config) []Detection {
 		}
 		return ri.H < rj.H
 	})
-	return results
 }
 
 type backgroundSamples struct {
 	dominant    bgColor
 	darkGray    bgColor
 	hasDarkGray bool
+	// topColors are the most frequent quantised colours, sorted by coverage.
+	// They are used to extend background detection to arbitrary solid colours.
+	topColors []bgColor
 }
 
 // sampleBackgrounds finds the most common quantised colour (5 bits/channel),
-// and, separately, the most common dark neutral colour (bins 8..71). The
-// latter covers image-viewer/dark-theme backdrops that are large but not the
-// global dominant colour.
+// the most common dark neutral colour (bins 8..71), and the most frequent
+// colours overall. Together these cover white, black, dark image-viewer
+// backdrops and arbitrary solid-colour pages.
 func sampleBackgrounds(shot *capture.Screenshot) backgroundSamples {
 	const bins = 1 << 15
 	hist := make([]uint32, bins)
@@ -194,16 +343,35 @@ func sampleBackgrounds(shot *capture.Screenshot) backgroundSamples {
 		return out
 	}
 
-	best := 0
+	type binRank struct {
+		bin   int
+		count uint32
+	}
+	top := make([]binRank, 0, maxTopBins)
+	insertTop := func(bin int, count uint32) {
+		if len(top) < maxTopBins {
+			top = append(top, binRank{bin: bin, count: count})
+			for i := len(top) - 1; i > 0 && top[i].count > top[i-1].count; i-- {
+				top[i], top[i-1] = top[i-1], top[i]
+			}
+			return
+		}
+		if count <= top[len(top)-1].count {
+			return
+		}
+		top[len(top)-1] = binRank{bin: bin, count: count}
+		for i := len(top) - 1; i > 0 && top[i].count > top[i-1].count; i-- {
+			top[i], top[i-1] = top[i-1], top[i]
+		}
+	}
+
 	bestDark := -1
 	for i := 0; i < bins; i++ {
 		n := hist[i]
 		if n == 0 {
 			continue
 		}
-		if n > hist[best] {
-			best = i
-		}
+		insertTop(i, n)
 		rb := (i >> 10) & 31
 		gb := (i >> 5) & 31
 		bb := i & 31
@@ -213,7 +381,16 @@ func sampleBackgrounds(shot *capture.Screenshot) backgroundSamples {
 			}
 		}
 	}
-	out.dominant = binToBG(best, float64(hist[best])/float64(total))
+	if len(top) == 0 {
+		out.dominant = white
+		return out
+	}
+	dominant := top[0]
+	out.dominant = binToBG(dominant.bin, float64(dominant.count)/float64(total))
+	out.topColors = make([]bgColor, 0, len(top))
+	for _, t := range top {
+		out.topColors = append(out.topColors, binToBG(t.bin, float64(t.count)/float64(total)))
+	}
 	if bestDark >= 0 {
 		cov := float64(hist[bestDark]) / float64(total)
 		if cov >= minDarkFallbackCoverage {
