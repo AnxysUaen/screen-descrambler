@@ -83,6 +83,7 @@ var (
 var (
 	ProcShellNotifyIconW     = Shell32.NewProc("Shell_NotifyIconW")
 	ProcSHGetPathFromIDListW = Shell32.NewProc("SHGetPathFromIDListW")
+	ProcShellExecuteW        = Shell32.NewProc("ShellExecuteW")
 )
 
 // kernel32
@@ -222,6 +223,9 @@ const (
 	PER_MONITOR_AWARE_V2 = ^uintptr(3) // (DPI_AWARENESS_CONTEXT)-4
 	MB_OK                = 0
 	MB_ICONERROR         = 0x10
+	MB_YESNO             = 0x04
+	MB_ICONQUESTION      = 0x20
+	IDYES                = 6
 )
 
 const (
@@ -414,4 +418,27 @@ func MessageBox(text, title string) {
 		uintptr(unsafe.Pointer(UTF16Ptrs(text))),
 		uintptr(unsafe.Pointer(UTF16Ptrs(title))),
 		MB_OK|MB_ICONERROR)
+}
+
+// MessageBoxYesNo shows a question dialog and reports whether Yes was chosen.
+func MessageBoxYesNo(text, title string) bool {
+	r, _, _ := ProcMessageBoxW.Call(0,
+		uintptr(unsafe.Pointer(UTF16Ptrs(text))),
+		uintptr(unsafe.Pointer(UTF16Ptrs(title))),
+		MB_YESNO|MB_ICONQUESTION)
+	return int(r) == IDYES
+}
+
+// OpenURL opens a URL in the user's default browser.
+func OpenURL(url string) error {
+	op := UTF16Ptrs("open")
+	file := UTF16Ptrs(url)
+	r, _, err := ProcShellExecuteW.Call(0,
+		uintptr(unsafe.Pointer(op)),
+		uintptr(unsafe.Pointer(file)),
+		0, 0, 1)
+	if r <= 32 {
+		return err
+	}
+	return nil
 }

@@ -196,6 +196,7 @@ type App struct {
 	cfgPath     string
 	logFile     *os.File
 	verifyCache *sourceVerifyCache
+	esPath      string
 
 	hInst uintptr
 	hwnd  uintptr
@@ -238,6 +239,20 @@ func main() {
 	log.Printf("%s %s starting; config=%s", appTitle, appVersion, cfgPath)
 	log.Printf("monitor interval=%dms poll=%dms rounds=%d auto_start=%v threshold=%.2f gap=%d",
 		cfg.MonitorIntervalMs, cfg.ShownPollIntervalMs, cfg.DecryptRounds, cfg.AutoStart, cfg.DetectThreshold, cfg.SeamRankGap)
+
+	app.esPath = source.FindEverythingCLI()
+	if app.esPath != "" {
+		log.Printf("everything es=%s", app.esPath)
+	} else {
+		log.Printf("everything es not found")
+		msg := "未找到 Everything 命令行工具 es.exe。\n\n按窗口标题文件名全局搜索源文件需要安装 Everything 并下载其命令行接口（es.exe）。\n\n下载页面：\n" +
+			source.EverythingDownloadURL + "\n\n是否打开下载页面？"
+		if winapi.MessageBoxYesNo(msg, appTitle+" - 缺少 Everything") {
+			if err := winapi.OpenURL(source.EverythingDownloadURL); err != nil {
+				log.Printf("open download page: %v", err)
+			}
+		}
+	}
 
 	if err := app.initWindow(); err != nil {
 		app.fatal("创建消息窗口失败", err)
@@ -567,6 +582,9 @@ func (a *App) probeSource(shot *capture.Screenshot, dets []detect.Detection) sou
 		if res, ok := a.trySourceCandidates(specific, d, crop); ok {
 			return res
 		}
+		if res, ok := a.trySourceCandidates(source.EverythingCandidates(a.esPath, win), d, crop); ok {
+			return res
+		}
 		if res, ok := a.trySourceCandidates(source.AppImageCandidates(win, d.Rect.W, d.Rect.H), d, crop); ok {
 			return res
 		}
@@ -591,7 +609,7 @@ func (a *App) probeSource(shot *capture.Screenshot, dets []detect.Detection) sou
 const blockDiffLimit = 35.0
 
 func ambiguousVia(via string) bool {
-	return via == "app-cache" || via == "recent-unmatched"
+	return via == "app-cache" || via == "recent-unmatched" || via == "everything"
 }
 
 const sourceVerifyWorkers = 4

@@ -310,6 +310,14 @@ func TestScanAppImagesAndAspectFilter(t *testing.T) {
 	}
 }
 
+func TestParseEverythingPaths(t *testing.T) {
+	out := []byte("C:\\pics\\571af7c9.jpg\r\nC:\\pics\\571af7c9.jpg.bak\r\n\"D:\\other\\571AF7C9.JPG\"\r\n")
+	got := parseEverythingPaths(out, "571af7c9.jpg")
+	if len(got) != 2 || got[0] != `C:\pics\571af7c9.jpg` || got[1] != `D:\other\571AF7C9.JPG` {
+		t.Fatalf("parseEverythingPaths = %q", got)
+	}
+}
+
 func TestAppImageGroupKey(t *testing.T) {
 	base := filepath.Join("C:", "pics", "2026-12")
 	a := appImageGroupKey(filepath.Join(base, "Ori", "abc123.jpg"))
